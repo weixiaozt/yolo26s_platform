@@ -8,10 +8,11 @@
         <span class="title">分类标注 — {{ project?.name }}</span>
       </div>
       <div class="toolbar-center">
-        <el-radio-group v-model="filter" size="small" @change="reload">
-          <el-radio-button label="all">全部 ({{ stats.total }})</el-radio-button>
-          <el-radio-button label="unlabeled">未标注 ({{ stats.unlabeled }})</el-radio-button>
-          <el-radio-button label="labeled">已标注 ({{ stats.labeled }})</el-radio-button>
+        <el-radio-group v-model="filter" size="small" aria-label="图像标注状态筛选" @change="reload">
+          <el-radio-button label="all">全部</el-radio-button>
+          <el-radio-button label="ok">OK</el-radio-button>
+          <el-radio-button label="labeled">有标注</el-radio-button>
+          <el-radio-button label="unlabeled">未标注</el-radio-button>
         </el-radio-group>
         <el-tag
           v-if="classFilters.length > 0"
@@ -35,7 +36,7 @@
       </div>
       <div class="toolbar-right">
         <span class="save-indicator" :class="saveState">{{ saveStateText }}</span>
-        <el-button size="small" @click="selectAll" :disabled="items.length === 0">全选</el-button>
+        <el-button size="small" @click="selectAll" :disabled="loading || items.length === 0">全选</el-button>
         <el-button size="small" @click="clearSelection" :disabled="selected.size === 0">取消选中</el-button>
       </div>
     </div>
@@ -45,7 +46,7 @@
       <div class="grid-wrap">
         <div class="grid-container" ref="gridRef" v-loading="loading">
           <div v-if="items.length === 0 && !loading" class="empty">
-            <el-empty :description="filter === 'all' ? '该项目暂无图片' : '此筛选下无图片'" />
+            <el-empty :description="filter === 'all' && !classFilters.length ? '该项目暂无图片' : '此筛选下无图片'" />
           </div>
           <div class="grid">
             <div
@@ -184,7 +185,7 @@ import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { projectApi, type DefectClass, type ProjectStats } from '../api/project'
-import { imageApi, type ImageInfo } from '../api/image'
+import { imageApi, type ImageInfo, type ImageListFilter } from '../api/image'
 import { annotationApi, type InferenceModelInfo } from '../api/annotation'
 import { useAnnotationPreferences } from '../composables/useAnnotationPreferences'
 
@@ -198,9 +199,10 @@ const defectClasses = ref<DefectClass[]>([])
 const items = ref<ImageInfo[]>([])
 const selected = ref<Set<number>>(new Set())
 const lastClickedId = ref<number | null>(null)
-const filter = ref<'all' | 'unlabeled' | 'labeled'>('all')
+const filter = ref<ImageListFilter>('all')
 const classFilters = ref<number[]>([])   // 按类别 id 多选筛选；空数组 = 不筛选
 const loading = ref(false)
+let pageRequestId = 0
 const page = ref(1)
 const pageSize = 36   // 6 × 6
 const totalItems = ref(0)
@@ -279,21 +281,27 @@ async function loadProject() {
 }
 
 async function loadPage() {
-  if (loading.value) return
+  const requestId = ++pageRequestId
   loading.value = true
   try {
-    const params: any = { page: page.value, page_size: pageSize }
-    if (filter.value !== 'all') params.status = filter.value
-    if (classFilters.value.length > 0 && filter.value !== 'unlabeled') {
-      params.class_ids = classFilters.value.join(',')
+    const params = {
+      page: page.value,
+      page_size: pageSize,
+      classification_filter: filter.value === 'all' ? undefined : filter.value,
+      class_ids: classFilters.value.length > 0 ? classFilters.value.join(',') : undefined,
     }
     const { data } = await imageApi.list(parseInt(props.projectId), params)
+    if (requestId !== pageRequestId) return
     items.value = data.items
     totalItems.value = data.total
-    // 滚到顶
     if (gridRef.value) gridRef.value.scrollTop = 0
+  } catch {
+    if (requestId !== pageRequestId) return
+    items.value = []
+    totalItems.value = 0
+    ElMessage.error('加载图像列表失败')
   } finally {
-    loading.value = false
+    if (requestId === pageRequestId) loading.value = false
   }
 }
 
@@ -306,34 +314,28 @@ function toggleClassFilter(cid: number) {
   if (set.has(cid)) set.delete(cid)
   else set.add(cid)
   classFilters.value = Array.from(set)
-  if (classFilters.value.length > 0 && filter.value === 'unlabeled') {
-    filter.value = 'labeled'
-  }
+  if (classFilters.value.length > 0) filter.value = 'all'
   page.value = 1
-  selected.value.clear()
+  clearSelection()
   loadPage()
 }
 function clearClassFilter() {
   classFilters.value = []
   page.value = 1
-  selected.value.clear()
+  clearSelection()
   loadPage()
 }
 
 async function reload() {
-  if (filter.value === 'unlabeled' && classFilters.value.length > 0) {
-    classFilters.value = []
-  }
+  classFilters.value = []
   page.value = 1
-  selected.value.clear()
+  clearSelection()
   await loadPage()
-  await loadProject()
-  await loadClassStats()
 }
 
 async function onPageChange(p: number) {
   page.value = p
-  selected.value.clear()
+  clearSelection()
   await loadPage()
 }
 
@@ -369,8 +371,8 @@ function selectAll() {
   selected.value = new Set(selected.value)
 }
 function clearSelection() {
-  selected.value.clear()
   selected.value = new Set()
+  lastClickedId.value = null
 }
 
 async function applyClass(classId: number | null) {
@@ -485,6 +487,7 @@ async function runFolderLabel() {
 }
 
 function onKD(e: KeyboardEvent) {
+  if (loading.value) return
   if (e.ctrlKey && (e.key === 'a' || e.key === 'A')) {
     e.preventDefault()
     selectAll()

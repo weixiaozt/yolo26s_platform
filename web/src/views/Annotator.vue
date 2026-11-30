@@ -69,9 +69,20 @@
     </div>
     <div class="main-area">
       <div class="nav-panel">
-        <div class="nav-header">图像列表</div>
+        <div class="nav-header">
+          <span>图像列表</span>
+          <el-select v-model="imageFilter" size="small" class="nav-filter" aria-label="图像标注状态筛选">
+            <el-option value="all" label="全部" />
+            <el-option value="ok" label="OK" />
+            <el-option value="labeled" label="有标注" />
+            <el-option value="unlabeled" label="未标注" />
+          </el-select>
+        </div>
         <div class="nav-list">
-          <div v-for="img in imageList" :key="img.id" :class="['nav-item',{active:img.id===currentImageId},imgSC(img)]" @click="switchImage(img.id)">
+          <div v-if="!filteredImageList.length" class="nav-empty">
+            {{ imageFilter === 'all' ? '暂无图片' : '此筛选下无图片' }}
+          </div>
+          <div v-for="img in filteredImageList" :key="img.id" :class="['nav-item',{active:img.id===currentImageId},imgSC(img)]" @click="switchImage(img.id)">
             <img :src="getThumbUrl(img.id)" class="nav-thumb" loading="lazy" />
             <div class="nav-info">
               <div class="nav-filename">{{ img.filename }}</div>
@@ -141,8 +152,8 @@
       <span>标注:{{ annotations.length }}</span>
       <span>缩放:{{ Math.round(zoomLevel*100) }}%</span>
       <span v-if="viewRot!==0" style="color:#E6A23C">视图旋转:{{ viewRot }}°</span>
-      <span v-if="currentImageIdx>=0">{{ currentImageIdx+1 }}/{{ imageList.length }}</span>
-      <span class="status-shortcuts">V 选择 · 空格+拖拽平移 · 滚轮缩放 · Ctrl+Z 撤销</span>
+      <span v-if="currentImageIdx>=0">{{ currentImageIdx+1 }}/{{ filteredImageList.length }}</span>
+      <span class="status-shortcuts">V 选择 · Ctrl+拖拽平移 · 滚轮缩放 · Ctrl+Z 撤销</span>
       <div v-if="isSegTask" class="seg-view-controls">
         <el-radio-group v-model="imageChannel" size="small" class="channel-radio">
           <el-radio-button label="O">O</el-radio-button>
@@ -162,10 +173,10 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { fabric } from 'fabric'
 import { projectApi, type DefectClass } from '../api/project'
-import { imageApi, type ImageInfo } from '../api/image'
+import { imageApi, type ImageInfo, type ImageListFilter } from '../api/image'
 import { annotationApi, type AnnotationData, type Point, type InferenceModelInfo } from '../api/annotation'
 import { useAnnotationPreferences } from '../composables/useAnnotationPreferences'
-import { pointInPolygon, polygonIntersectsRect, clampGroupDelta } from '../utils/annotationGeometry'
+import { pointInPolygon, polygonIntersectsRect, clampGroupDelta, mergeOverlappingPolygons } from '../utils/annotationGeometry'
 
 const props = defineProps<{ projectId: string; imageId: string }>()
 const router = useRouter()
@@ -173,6 +184,8 @@ const rootRef = ref<HTMLElement>()
 const currentImageId = ref(parseInt(props.imageId))
 const currentImage = ref<ImageInfo|null>(null)
 const imageList = ref<ImageInfo[]>([])
+const imageFilter = ref<ImageListFilter>('all')
+const filteredImageList = computed(()=>imageFilter.value==='all'?imageList.value:imageList.value.filter(matchesImageFilter))
 const defectClasses = ref<DefectClass[]>([])
 const annotations = ref<AnnotationData[]>([])
 const projectTaskType = ref<'seg'|'det'|'cls'|'obb'>('seg')
@@ -189,9 +202,6 @@ const inferModels = ref<InferenceModelInfo[]>([])
 const inferModelIdx = ref(0)
 const inferLoading = ref(false)
 const selectedInferModel = computed(() => inferModels.value[inferModelIdx.value] || null)
-// 切工具 / 切类别 / 切图 时重置 Shift 追加锚点——避免追加到不相关的旧标注
-watch(currentTool,()=>{lastBrushAnnIdx=-1;lastBrushPts=[]})
-watch(selectedClassId,()=>{lastBrushAnnIdx=-1;lastBrushPts=[]})
 watch(showAnnotationLayer,(visible)=>{
   if(suppressViewControlWatch)return
   if(!visible){
@@ -220,38 +230,40 @@ const saveStateText = computed(()=>({
 const zoomLevel = ref(1)
 const dirty = ref(false)
 const spaceDown = ref(false)
+const ctrlDown = ref(false)
 const undoStack = ref<string[]>([])
 const redoStack = ref<string[]>([])
-const canUndo = computed(()=>undoStack.value.length>0)
+const canUndo = computed(()=>isDrawing.value||undoStack.value.length>0)
 const canRedo = computed(()=>redoStack.value.length>0)
-const currentImageIdx = computed(()=>imageList.value.findIndex(i=>i.id===currentImageId.value))
-const hasPrev = computed(()=>currentImageIdx.value>0)
-const hasNext = computed(()=>currentImageIdx.value<imageList.value.length-1)
+const currentImageIdx = computed(()=>filteredImageList.value.findIndex(i=>i.id===currentImageId.value))
+const currentProjectImageIdx = computed(()=>imageList.value.findIndex(i=>i.id===currentImageId.value))
+const previousImage = computed(()=>findNeighborImage(-1))
+const followingImage = computed(()=>findNeighborImage(1))
+const hasPrev = computed(()=>Boolean(previousImage.value))
+const hasNext = computed(()=>Boolean(followingImage.value))
 const statusLabel = computed(()=>({unlabeled:'未标注',labeling:'标注中',labeled:'已标注',reviewed:'OK'})[currentImage.value?.status||'']||'')
 const statusTagType = computed(()=>({unlabeled:'info',labeling:'warning',labeled:'',reviewed:'success'})[currentImage.value?.status||''] as any||'info')
 const isSegTask = computed(()=>projectTaskType.value==='seg')
 const showBrushSize = computed(()=>['brush','circle','polyline','eraser'].includes(currentTool.value))
 const toolHint = computed(()=>{
+  if(ctrlDown.value) return '按住 Ctrl 拖拽移动画布'
   if(!showAnnotationLayer.value)return '标注已隐藏，勾选“显示标注”后可编辑'
-  if(spaceDown.value) return '按住空格拖拽移动画布'
+  const pointHint='点击加点 · 双击/回车完成 · Ctrl+Z 撤回一点 · Shift 完成时融合重叠标注 · Esc 取消'
   return({
-    polygon:isDrawing.value?'点击加顶点·双击/回车完成·Esc取消':'点击开始画多边形',
-    rect:'点击拖拽画矩形',
-    brush:'按住涂抹·松开生成标注·按住 Shift 涂抹追加到上一段（大缺陷分多笔涂）',circle:'点击拖拽画圆',
-    polyline:isDrawing.value?'点击加折点·双击/回车完成':'点击开始画折线',
-    eraser:'按住涂抹擦除标注区域',boxEraser:'拖拽框选删除',select:'左拖平移/顶点编辑 · Shift 点选/框选 · Ctrl 拖对象/绿点 · 双击适应窗口',
+    polygon:isDrawing.value?pointHint:'点击开始画多边形',
+    rect:'拖拽画矩形 · Shift 松开时融合重叠标注',
+    brush:'按住涂抹 · Shift 松开时融合重叠标注',circle:'拖拽画圆 · Shift 松开时融合重叠标注',
+    polyline:isDrawing.value?pointHint:'点击开始画折线',
+    eraser:'按住涂抹擦除标注区域',boxEraser:'拖拽框选删除',select:'左拖平移/顶点编辑 · Shift 点选/框选 · 空格拖对象/绿点 · 双击适应窗口',
   })[currentTool.value]||''
 })
 const canvasAreaRef = ref<HTMLElement>()
 let canvas:fabric.Canvas|null=null
-let drawingPoints:{x:number;y:number}[]=[]
+let drawingPoints:Point[]=[]
+let draftMarks:fabric.Object[][]=[]
+let draftPreview:fabric.Line|null=null
 let brushPts:{x:number;y:number}[]=[]
 let isBrushing=false
-// Shift 追加：分多笔涂同一个缺陷时，按住 Shift 涂的笔迹会自动合并到上一段
-// 而非新建独立 annotation。lastBrushAnnIdx 跟踪上次 brush 落到 annotations
-// 数组的位置，lastBrushPts 累积笔迹点序列重新 rasterContour 拟合。
-let lastBrushAnnIdx=-1
-let lastBrushPts:{x:number;y:number}[]=[]
 let isErasing=false
 let eraserPts:{x:number;y:number}[]=[]
 let circleStart:{x:number;y:number}|null=null
@@ -583,8 +595,16 @@ async function loadProject(){
   if(data.defect_classes.length>0)selectedClassId.value=data.defect_classes[0].id!
 }
 async function loadImageList(){
-  const{data}=await imageApi.list(parseInt(props.projectId),{page:1,page_size:999})
-  imageList.value=data.items
+  const projectId=parseInt(props.projectId)
+  const pageSize=1000
+  const{data:first}=await imageApi.list(projectId,{page:1,page_size:pageSize})
+  const images=[...first.items]
+  for(let page=2;images.length<first.total;page++){
+    const{data}=await imageApi.list(projectId,{page,page_size:pageSize})
+    if(!data.items.length)break
+    images.push(...data.items)
+  }
+  imageList.value=images
 }
 
 async function loadInferModels(){
@@ -689,7 +709,7 @@ function initCanvas(){
 
   canvas.on('mouse:down',(opt)=>{
     rootRef.value?.focus({preventScroll:true})
-    if(spaceDown.value||opt.e.button===2||opt.e.button===1){
+    if(opt.e.ctrlKey||opt.e.button===2||opt.e.button===1){
       beginCanvasGesture(opt,true);return
     }
     if(opt.e.button!==0)return
@@ -698,8 +718,7 @@ function initCanvas(){
       beginCanvasGesture(opt);return
     }
     if(!showAnnotationLayer.value)return
-    if(tool==='polygon')onPolyClick(p)
-    else if(tool==='polyline')onPolylineClick(p)
+    if(tool==='polygon'||tool==='polyline')addDraftPoint(p)
     else if(tool==='brush'){isBrushing=true;brushPts=[{x:p.x,y:p.y}]}
     else if(tool==='eraser'){isErasing=true;eraserPts=[{x:p.x,y:p.y}]}
     else if(tool==='circle')circleStart={x:p.x,y:p.y}
@@ -710,8 +729,7 @@ function initCanvas(){
   canvas.on('mouse:move',(opt)=>{
     if(canvasGesture){moveCanvasGesture(opt.e);return}
     const p=canvas!.getPointer(opt.e)
-    if(currentTool.value==='polygon'&&isDrawing.value)drawTmpLine(p)
-    else if(currentTool.value==='polyline'&&isDrawing.value)drawTmpLine(p)
+    if(isDrawing.value)drawTmpLine(p)
     else if(currentTool.value==='brush'&&isBrushing){brushPts.push({x:p.x,y:p.y});drawDotAt(p,clsColor(selectedClassId.value)+'66')}
     else if(currentTool.value==='eraser'&&isErasing){eraserPts.push({x:p.x,y:p.y});drawDotAt(p,'rgba(255,80,80,0.5)')}
     else if(currentTool.value==='circle'&&circleStart)drawCirclePrev(p)
@@ -722,17 +740,17 @@ function initCanvas(){
   canvas.on('mouse:up',(opt)=>{
     if(canvasGesture){moveCanvasGesture(opt.e);finishCanvasGesture();return}
     const p=canvas!.getPointer(opt.e)
-    if(currentTool.value==='brush'&&isBrushing)finishBrush(!!(opt.e as any).shiftKey)
+    if(currentTool.value==='brush'&&isBrushing)finishBrush(opt.e.shiftKey)
     else if(currentTool.value==='eraser'&&isErasing)finishEraser()
-    else if(currentTool.value==='circle'&&circleStart)finishCircle(p)
-    else if(currentTool.value==='rect'&&rectStart)finishRect(p)
+    else if(currentTool.value==='circle'&&circleStart)finishCircle(p,opt.e.shiftKey)
+    else if(currentTool.value==='rect'&&rectStart)finishRect(p,opt.e.shiftKey)
     else if(currentTool.value==='boxEraser'&&boxEraserStart)finishBoxEraser()
   })
 
-  canvas.on('mouse:dblclick',()=>{
+  canvas.on('mouse:dblclick',(opt)=>{
+    if(opt.e.ctrlKey||opt.e.button!==0)return
     if(currentTool.value==='select')zoomFit()
-    else if(currentTool.value==='polygon'&&isDrawing.value)finishPolygon()
-    else if(currentTool.value==='polyline'&&isDrawing.value)finishPolyline()
+    else if(isDrawing.value)finishPointDrawing(opt.e.shiftKey)
   })
   canvasAreaRef.value.addEventListener('contextmenu',e=>e.preventDefault())
 }
@@ -771,12 +789,12 @@ function beginCanvasGesture(opt:any,forcePan=false){
   const hit=handle?handle._annIdx:hitAnnotation(p)
   const selectedHit=handle&&!handle._rotHandle?handle._annIdx:hitAnnotation(p,true)
   let kind:CanvasGesture['kind']='pan'
-  // 固定本次手势：Shift 框选；Ctrl 拖顶点也只移动整组；普通左拖顶点才修点。
+  // 固定本次手势：Shift 框选；空格拖顶点时移动整组；普通左拖顶点调整该顶点。
   if(!forcePan&&showAnnotationLayer.value){
     if(e.shiftKey)kind='marquee'
-    else if(e.ctrlKey&&handle?._rotHandle)kind='rotate'
-    else if(e.ctrlKey&&selectedHit>=0)kind='move'
-    else if(!e.ctrlKey&&handle&&!handle._rotHandle)kind='vertex'
+    else if(spaceDown.value&&handle?._rotHandle)kind='rotate'
+    else if(spaceDown.value&&selectedHit>=0)kind='move'
+    else if(!spaceDown.value&&handle&&!handle._rotHandle)kind='vertex'
   }
   const g:CanvasGesture={
     kind,start:p,end:p,clientStart:{x:e.clientX,y:e.clientY},viewport:[...canvas.viewportTransform!],
@@ -885,6 +903,7 @@ function finishCanvasGesture(cancel=false){
 
 function onWindowBlur(){
   spaceDown.value=false
+  ctrlDown.value=false
   finishCanvasGesture()
 }
 
@@ -903,6 +922,7 @@ function onToolChange(){
 
 async function loadImageAndAnnotations(){
   if(!canvas)return
+  cancelDrawing()
   currentImage.value=imageList.value.find(i=>i.id===currentImageId.value)||null
   viewRot.value=rotMap.get(currentImageId.value)??0
   suppressViewControlWatch=true
@@ -943,7 +963,7 @@ function renderAnnotations(){
     return
   }
   const W=dispW(),H=dispH()
-  // 禁用 Fabric 原生拖动，避免和画布平移、Ctrl 编辑手势同时生效。
+  // 禁用 Fabric 原生拖动，避免和画布平移、空格编辑手势同时生效。
   const isSelectTool=currentTool.value==='select'
   annotations.value.forEach((ann,idx)=>{
     const c=clsColor(ann.class_id)
@@ -963,65 +983,24 @@ function renderAnnotations(){
   highlightSelected()
 }
 
-// ====== 多边形 ======
-function onPolyClick(p:{x:number;y:number}){
-  if(!isDrawing.value){isDrawing.value=true;drawingPoints=[{x:p.x,y:p.y}]}
-  else drawingPoints.push({x:p.x,y:p.y})
-  drawDotFixed(p.x,p.y)
-}
-async function finishPolygon(){
-  if(!currentImage.value||drawingPoints.length<3){cancelDrawing();return}
-  if(!(await ensureCanAddDefect())){cancelDrawing();return}
+// ====== 多边形 / 折线 ======
+function finishPointDrawing(append:boolean){
+  const points=drawingPoints
+  const isPolygon=currentTool.value==='polygon'
+  cancelDrawing()
+  if(!currentImage.value||points.length<(isPolygon?3:2))return
   const W=dispW(),H=dispH()
-  addAnn(drawingPoints.map(p=>({x:p.x/W,y:p.y/H})));cancelDrawing()
+  const polygon=isPolygon?points.map(p=>({x:p.x/W,y:p.y/H})):rasterContour(points,brushSize.value,W,H)
+  commitDrawing(polygon,append)
 }
 
 // ====== 涂抹 ======
-async function finishBrush(append:boolean=false){
-  isBrushing=false;cleanTmp()
-  if(!currentImage.value||brushPts.length<2)return
-  if(!(await ensureCanAddDefect())){brushPts=[];return}
-  const W=dispW(),H=dispH()
-  // Shift 追加：拼接上次笔迹 + 本次笔迹，重新 rasterContour 拟合（rasterContour
-  // 会在两笔末尾与下一笔开头之间画连线，自动桥接两段）。仅当上次 brush
-  // annotation 仍在且同类时生效。
-  if(append&&lastBrushAnnIdx>=0&&lastBrushAnnIdx<annotations.value.length
-     &&annotations.value[lastBrushAnnIdx].class_id===selectedClassId.value
-     &&lastBrushPts.length>0){
-    const combined=[...lastBrushPts,...brushPts]
-    const poly=rasterContour(combined,brushSize.value,W,H)
-    if(poly.length>=3){
-      pushUndo()
-      annotations.value[lastBrushAnnIdx]={class_id:selectedClassId.value,polygon:sanitizePolygon(poly)}
-      lastBrushPts=combined
-      dirty.value=true
-      renderAnnotations()
-      scheduleAutoSave()
-      brushPts=[]
-      return
-    }
-  }
-  const poly=rasterContour(brushPts,brushSize.value,W,H)
-  if(poly.length>=3){
-    addAnn(poly)
-    lastBrushAnnIdx=annotations.value.length-1
-    lastBrushPts=[...brushPts]
-  }
+function finishBrush(append:boolean){
+  const points=brushPts
   brushPts=[]
-}
-
-// ====== 折线 ======
-function onPolylineClick(p:{x:number;y:number}){
-  if(!isDrawing.value){isDrawing.value=true;drawingPoints=[{x:p.x,y:p.y}]}
-  else drawingPoints.push({x:p.x,y:p.y})
-  drawDotFixed(p.x,p.y)
-}
-async function finishPolyline(){
-  if(!currentImage.value||drawingPoints.length<2){cancelDrawing();return}
-  if(!(await ensureCanAddDefect())){cancelDrawing();return}
-  const W=dispW(),H=dispH()
-  const poly=rasterContour(drawingPoints,brushSize.value,W,H)
-  if(poly.length>=3)addAnn(poly);cancelDrawing()
+  isBrushing=false;cleanTmp()
+  if(!currentImage.value||points.length<2)return
+  commitDrawing(rasterContour(points,brushSize.value,dispW(),dispH()),append)
 }
 
 // ====== 圆形 ======
@@ -1032,14 +1011,19 @@ function drawCirclePrev(p:{x:number;y:number}){
   const ci=new fabric.Circle({left:circleStart.x-r,top:circleStart.y-r,radius:r,fill:c+'33',stroke:c,strokeWidth:0.5,selectable:false,evented:false})
   ;(ci as any)._tmp=true;canvas.add(ci);canvas.requestRenderAll()
 }
-async function finishCircle(p:{x:number;y:number}){
-  if(!currentImage.value||!circleStart){circleStart=null;cleanTmp();return}
-  const r=Math.sqrt((p.x-circleStart.x)**2+(p.y-circleStart.y)**2)
-  if(r<2){circleStart=null;cleanTmp();return}
-  if(!(await ensureCanAddDefect())){circleStart=null;cleanTmp();return}
+function finishCircle(p:Point,append:boolean){
+  const start=circleStart
+  circleStart=null;cleanTmp()
+  if(!currentImage.value||!start)return
+  const r=Math.hypot(p.x-start.x,p.y-start.y)
+  if(r<2)return
   const W=dispW(),H=dispH()
-  const poly:Point[]=[];for(let i=0;i<32;i++){const a=2*Math.PI*i/32;poly.push({x:Math.max(0,Math.min(1,(circleStart.x+r*Math.cos(a))/W)),y:Math.max(0,Math.min(1,(circleStart.y+r*Math.sin(a))/H))})}
-  addAnn(poly);circleStart=null;cleanTmp()
+  const poly:Point[]=[]
+  for(let i=0;i<32;i++){
+    const a=2*Math.PI*i/32
+    poly.push({x:(start.x+r*Math.cos(a))/W,y:(start.y+r*Math.sin(a))/H})
+  }
+  commitDrawing(poly,append)
 }
 
 // ====== 矩形 ======
@@ -1051,18 +1035,18 @@ function drawRectPrev(p:{x:number;y:number}){
   const r=new fabric.Rect({left:x,top:y,width:w,height:h,fill:c+'33',stroke:c,strokeWidth:0.5,selectable:false,evented:false})
   ;(r as any)._tmp=true;canvas.add(r);canvas.requestRenderAll()
 }
-async function finishRect(p:{x:number;y:number}){
-  if(!currentImage.value||!rectStart){rectStart=null;cleanTmp();return}
+function finishRect(p:Point,append:boolean){
+  const start=rectStart
+  rectStart=null;cleanTmp()
+  if(!currentImage.value||!start)return
   const W=dispW(),H=dispH()
-  const x1=Math.min(rectStart.x,p.x),y1=Math.min(rectStart.y,p.y)
-  const x2=Math.max(rectStart.x,p.x),y2=Math.max(rectStart.y,p.y)
-  if(x2-x1<3||y2-y1<3){rectStart=null;cleanTmp();return} // 太小忽略
-  // 4 点多边形：左上 → 右上 → 右下 → 左下
-  if(!(await ensureCanAddDefect())){rectStart=null;cleanTmp();return}
+  const x1=Math.min(start.x,p.x),y1=Math.min(start.y,p.y)
+  const x2=Math.max(start.x,p.x),y2=Math.max(start.y,p.y)
+  if(x2-x1<3||y2-y1<3)return
   const poly:Point[]=[
     {x:x1/W,y:y1/H},{x:x2/W,y:y1/H},{x:x2/W,y:y2/H},{x:x1/W,y:y2/H},
   ]
-  addAnn(poly);rectStart=null;cleanTmp()
+  commitDrawing(poly,append)
 }
 
 // ====== 像素级擦除 ======
@@ -1106,12 +1090,14 @@ function setLocalImageStatus(status:ImageInfo['status'], annotationCount=annotat
 
 async function ensureCanAddDefect(){
   if(currentImage.value?.status!=='reviewed')return true
+  const imageId=currentImageId.value
   try{
     await ElMessageBox.confirm(
       '当前图片已标记为 OK，添加缺陷会取消 OK 状态，并按缺陷样本参与训练。是否继续？',
       '取消 OK 标记',
       {confirmButtonText:'继续标注缺陷',cancelButtonText:'取消',type:'warning'},
     )
+    if(imageId!==currentImageId.value)return false
     setLocalImageStatus(annotations.value.length>0?'labeled':'unlabeled')
     return true
   }catch{
@@ -1166,34 +1152,97 @@ function sanitizePolygon(polygon:Point[]):Point[]{
   return out
 }
 
-function addAnn(polygon:Point[]){
+async function commitDrawing(polygon:Point[],append:boolean){
+  const image=currentImage.value,classId=selectedClassId.value
   const cleaned=sanitizePolygon(polygon)
-  if(cleaned.length<3)return // 至少 3 点
+  if(!image||cleaned.length<3)return
+  if(image.status==='reviewed'&&!(await ensureCanAddDefect()))return
+  if(image!==currentImage.value||classId!==selectedClassId.value)return
+
+  let merge:ReturnType<typeof mergeOverlappingPolygons>=null
+  if(append){
+    const candidates=annotations.value.flatMap((ann,index)=>ann.class_id===classId?[{index,polygon:ann.polygon}]:[])
+    try{
+      merge=mergeOverlappingPolygons(cleaned,candidates)
+      if(merge){
+        merge.polygon=sanitizePolygon(merge.polygon)
+        if(merge.polygon.length<3)throw new Error('融合轮廓无效')
+      }
+    }catch{
+      merge=null
+      ElMessage.warning('融合轮廓无法保存，本次绘制保留为新标注')
+    }
+  }
   pushUndo()
-  annotations.value.push({class_id:selectedClassId.value,polygon:cleaned})
+  if(merge){
+    const indices=new Set(merge.indices)
+    const mergedAnnotation={class_id:classId,polygon:merge.polygon}
+    annotations.value=annotations.value.flatMap((ann,index)=>
+      index===merge.indices[0]?[mergedAnnotation]:indices.has(index)?[]:[ann])
+    clearSelection()
+  }else{
+    annotations.value.push({class_id:classId,polygon:cleaned})
+  }
   setLocalImageStatus('labeled',annotations.value.length)
   dirty.value=true
   renderAnnotations()
   scheduleAutoSave()
 }
-function drawDotFixed(x:number,y:number){
-  if(!canvas)return;const c=clsColor(selectedClassId.value)
-  const d=new fabric.Circle({left:x-0.4,top:y-0.4,radius:0.4,fill:'#FFF',stroke:c,strokeWidth:0.2,selectable:false,evented:false})
-  ;(d as any)._tmp=true;canvas.add(d);canvas.requestRenderAll()
+
+function addDraftPoint(p:Point){
+  if(!canvas)return
+  clearDraftPreview()
+  const marks:fabric.Object[]=[]
+  const previous=drawingPoints[drawingPoints.length-1]
+  if(previous&&(previous.x!==p.x||previous.y!==p.y))marks.push(dashedDraftLine(previous,p))
+  const radius=1.5/canvas.getZoom()
+  const dot=new fabric.Circle({left:p.x-radius,top:p.y-radius,radius,fill:'#fff',selectable:false,evented:false})
+  ;(dot as any)._tmp=true
+  marks.push(dot)
+  canvas.add(...marks)
+  draftMarks.push(marks)
+  drawingPoints.push({x:p.x,y:p.y})
+  isDrawing.value=true
+  canvas.requestRenderAll()
+}
+function undoDraftPoint(){
+  if(!canvas)return
+  drawingPoints.pop()
+  const marks=draftMarks.pop()
+  if(marks)canvas.remove(...marks)
+  clearDraftPreview()
+  isDrawing.value=drawingPoints.length>0
+  canvas.requestRenderAll()
 }
 function drawDotAt(p:{x:number;y:number},color:string){
   if(!canvas)return
   const d=new fabric.Circle({left:p.x-brushSize.value/2,top:p.y-brushSize.value/2,radius:brushSize.value/2,fill:color,selectable:false,evented:false})
   ;(d as any)._tmp=true;canvas.add(d)
 }
-function drawTmpLine(p:{x:number;y:number}){
-  if(!canvas||drawingPoints.length===0)return
-  canvas.getObjects().filter(o=>(o as any)._tl).forEach(o=>canvas!.remove(o))
-  const last=drawingPoints[drawingPoints.length-1],c=clsColor(selectedClassId.value)
-  const ln=new fabric.Line([last.x,last.y,p.x,p.y],{stroke:c,strokeWidth:0.375,strokeDashArray:[5,3],selectable:false,evented:false})
-  ;(ln as any)._tmp=true;(ln as any)._tl=true;canvas.add(ln);canvas.requestRenderAll()
+function dashedDraftLine(start:Point,end:Point){
+  const zoom=canvas!.getZoom()
+  const line=new fabric.Line([start.x,start.y,end.x,end.y],{
+    stroke:clsColor(selectedClassId.value),strokeWidth:1.25/zoom,
+    strokeDashArray:[5/zoom,3/zoom],selectable:false,evented:false,objectCaching:false,
+  })
+  ;(line as any)._tmp=true
+  return line
 }
-function cancelDrawing(){isDrawing.value=false;drawingPoints=[];isBrushing=false;brushPts=[];isErasing=false;eraserPts=[];circleStart=null;rectStart=null;boxEraserStart=null;lastBrushAnnIdx=-1;lastBrushPts=[];cleanTmp()}
+function clearDraftPreview(){
+  if(draftPreview)canvas?.remove(draftPreview)
+  draftPreview=null
+}
+function drawTmpLine(p:Point){
+  if(!canvas||drawingPoints.length===0)return
+  clearDraftPreview()
+  draftPreview=dashedDraftLine(drawingPoints[drawingPoints.length-1],p)
+  canvas.add(draftPreview);canvas.requestRenderAll()
+}
+function cancelDrawing(){
+  isDrawing.value=false;drawingPoints=[];draftMarks=[];draftPreview=null
+  isBrushing=false;brushPts=[];isErasing=false;eraserPts=[]
+  circleStart=null;rectStart=null;boxEraserStart=null;cleanTmp()
+}
 function cleanTmp(){if(!canvas)return;canvas.getObjects().filter(o=>(o as any)._tmp).forEach(o=>canvas!.remove(o));canvas.requestRenderAll()}
 function clearSelection(){
   selectedAnnIndices.value=new Set()
@@ -1282,7 +1331,7 @@ function highlightSelected(){
   canvas.requestRenderAll()
 }
 
-// ====== 所有选中对象的顶点与旋转手柄；左拖顶点，Ctrl 拖对象或绿点 ======
+// ====== 所有选中对象的顶点与旋转手柄；左拖顶点，空格拖对象或绿点 ======
 function showSelectionHandles(){
   removeVertexHandles()
   if(!canvas||!currentImage.value||!showAnnotationLayer.value||currentTool.value!=='select')return
@@ -1355,7 +1404,14 @@ async function pasteAnn(){
 }
 function delAnn(idx:number){pushUndo();annotations.value.splice(idx,1);dirty.value=true;clearSelection();removeVertexHandles();renderAnnotations();scheduleAutoSave()}
 function pushUndo(snapshot=JSON.stringify(annotations.value)){undoStack.value.push(snapshot);redoStack.value=[];if(undoStack.value.length>50)undoStack.value.shift()}
-function undo(){finishCanvasGesture();if(!canUndo.value)return;redoStack.value.push(JSON.stringify(annotations.value));annotations.value=JSON.parse(undoStack.value.pop()!);dirty.value=true;clearSelection();renderAnnotations();scheduleAutoSave()}
+function undo(){
+  finishCanvasGesture()
+  if(isDrawing.value){undoDraftPoint();return}
+  if(!undoStack.value.length)return
+  redoStack.value.push(JSON.stringify(annotations.value))
+  annotations.value=JSON.parse(undoStack.value.pop()!)
+  dirty.value=true;clearSelection();renderAnnotations();scheduleAutoSave()
+}
 function redo(){finishCanvasGesture();if(!canRedo.value)return;undoStack.value.push(JSON.stringify(annotations.value));annotations.value=JSON.parse(redoStack.value.pop()!);dirty.value=true;clearSelection();renderAnnotations();scheduleAutoSave()}
 
 /**
@@ -1419,11 +1475,23 @@ async function switchImage(id:number){
     }
   }
   removeVertexHandles();clearSelection()
-  lastBrushAnnIdx=-1;lastBrushPts=[]
   currentImageId.value=id;await loadImageAndAnnotations()
 }
-function prevImage(){if(hasPrev.value)switchImage(imageList.value[currentImageIdx.value-1].id)}
-function nextImage(){if(hasNext.value)switchImage(imageList.value[currentImageIdx.value+1].id)}
+function matchesImageFilter(image:ImageInfo){
+  if(imageFilter.value==='all')return true
+  if(imageFilter.value==='ok')return image.status==='reviewed'
+  if(image.status==='reviewed')return false
+  return imageFilter.value==='labeled'?image.annotation_count>0:image.annotation_count===0
+}
+
+function findNeighborImage(step:1|-1){
+  const images=imageList.value
+  for(let index=currentProjectImageIdx.value+step;index>=0&&index<images.length;index+=step){
+    if(matchesImageFilter(images[index]))return images[index]
+  }
+}
+function prevImage(){if(previousImage.value)switchImage(previousImage.value.id)}
+function nextImage(){if(followingImage.value)switchImage(followingImage.value.id)}
 function goBack(){router.push(`/project/${props.projectId}`)}
 function zoomFit(){
   if(!canvas||!canvasAreaRef.value)return
@@ -1440,14 +1508,15 @@ function zoomFit(){
 }
 function onKD(e:KeyboardEvent){
   if((e.target as HTMLElement)?.closest('input:not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"],[role="spinbutton"]'))return
-  if(e.code==='Space'){e.preventDefault();spaceDown.value=true}
+  if(e.key==='Control')ctrlDown.value=true
+  else if(e.code==='Space'){e.preventDefault();spaceDown.value=true}
   else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='v'||e.key==='V')){
     e.preventDefault()
     if(currentTool.value!=='select'){currentTool.value='select';onToolChange()}
   }
   else if(e.key==='Escape'){finishCanvasGesture(true);cancelDrawing()}
-  else if(e.key==='Enter'&&isDrawing.value){if(currentTool.value==='polygon')finishPolygon();else if(currentTool.value==='polyline')finishPolyline()}
-  else if(e.ctrlKey&&e.key==='z'){e.preventDefault();undo()}
+  else if(e.key==='Enter'&&isDrawing.value){e.preventDefault();finishPointDrawing(e.shiftKey)}
+  else if(e.ctrlKey&&e.key.toLowerCase()==='z'){e.preventDefault();undo()}
   else if(e.ctrlKey&&e.key==='y'){e.preventDefault();redo()}
   else if(e.ctrlKey&&e.key==='s'){e.preventDefault();handleSave({immediate:true})}
   else if(e.ctrlKey&&(e.key==='c'||e.key==='C')){e.preventDefault();copyAnn()}
@@ -1456,7 +1525,10 @@ function onKD(e:KeyboardEvent){
   else if(!e.ctrlKey&&(e.key==='d'||e.key==='ArrowRight'))nextImage()
   else if(!e.ctrlKey&&(e.key==='r'||e.key==='R'))rotateView(90)
 }
-function onKU(e:KeyboardEvent){if(e.code==='Space')spaceDown.value=false}
+function onKU(e:KeyboardEvent){
+  if(e.code==='Space')spaceDown.value=false
+  if(e.key==='Control')ctrlDown.value=e.ctrlKey
+}
 function getThumbUrl(id:number){return imageApi.getFileUrl(id,true)}
 function clsColor(cid:number){return defectClasses.value.find(c=>c.id===cid)?.color||'#FF0000'}
 function clsName(cid:number){return defectClasses.value.find(c=>c.id===cid)?.name||'未知'}
@@ -1490,8 +1562,10 @@ function imgSC(img:ImageInfo){return{'sc-u':img.status==='unlabeled','sc-l':img.
 .channel-radio{white-space:nowrap}
 .main-area{display:flex;flex:1;overflow:hidden}
 .nav-panel{width:200px;background:#252525;border-right:1px solid #444;display:flex;flex-direction:column}
-.nav-header{padding:10px 12px;font-size:13px;font-weight:600;border-bottom:1px solid #333;color:#aaa}
+.nav-header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;font-size:13px;font-weight:600;border-bottom:1px solid #333;color:#aaa}
+.nav-filter{width:94px}
 .nav-list{flex:1;overflow-y:auto}
+.nav-empty{padding:16px 8px;text-align:center;font-size:12px;color:#999}
 .nav-item{display:flex;align-items:center;gap:8px;padding:6px 8px;cursor:pointer;border-bottom:1px solid #333;border-left:3px solid transparent;transition:all .15s}
 .nav-item:hover{background:#333}.nav-item.active{background:#1a3a5c;border-left-color:#409EFF}
 .nav-item.sc-u{border-left-color:#555}.nav-item.sc-l{border-left-color:#E6A23C}.nav-item.sc-r{border-left-color:#67C23A}

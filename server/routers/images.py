@@ -7,12 +7,13 @@ import hashlib
 import shutil
 import uuid
 from pathlib import Path
+from typing import Annotated, Literal
 
 import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import FileResponse
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -241,11 +242,28 @@ def list_images(
     class_id: int | None = Query(default=None, description="按图像分类 id 过滤（cls 项目专用）"),
     class_ids: str | None = Query(default=None, description="按多个图像分类 id 过滤，逗号分隔（cls 项目专用）"),
     db: Session = Depends(get_db),
+    classification_filter: Annotated[
+        Literal["ok", "labeled", "unlabeled"] | None,
+        Query(description="分类标注列表筛选：OK、有标注或未标注"),
+    ] = None,
 ):
     """获取图像列表（分页）"""
     query = db.query(Image).filter(Image.project_id == project_id)
     if status:
         query = query.filter(Image.status == status)
+    if classification_filter:
+        ok_classes = select(DefectClass.id).where(
+            DefectClass.project_id == project_id,
+            func.lower(func.trim(DefectClass.name)).in_(("ok", "正常")),
+        )
+        has_class = Image.class_id.is_not(None)
+        is_ok = or_(Image.status == "reviewed", and_(has_class, Image.class_id.in_(ok_classes)))
+        if classification_filter == "ok":
+            query = query.filter(is_ok)
+        elif classification_filter == "labeled":
+            query = query.filter(~is_ok, has_class)
+        else:
+            query = query.filter(~is_ok, ~has_class)
     parsed_class_ids: list[int] = []
     if class_ids:
         for raw in class_ids.split(","):
@@ -264,7 +282,7 @@ def list_images(
     total = query.count()
     images = (
         query
-        .order_by(Image.created_at.desc())
+        .order_by(Image.created_at.desc(), Image.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()

@@ -1,4 +1,5 @@
 import type { Point } from '../api/annotation'
+import polygonClipping, { type Polygon } from 'polygon-clipping'
 
 const EPS = 1e-9
 const cross = (a: Point, b: Point, p: Point) => (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x)
@@ -24,6 +25,40 @@ function segmentsIntersect(a: Point,b: Point,c: Point,d: Point) {
   return ((abC>EPS && abD<-EPS || abC<-EPS && abD>EPS) &&
     (cdA>EPS && cdB<-EPS || cdA<-EPS && cdB>EPS)) ||
     onSegment(c,a,b) || onSegment(d,a,b) || onSegment(a,c,d) || onSegment(b,c,d)
+}
+
+function polygonBounds(points: Point[]) {
+  let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity
+  for (const p of points) {
+    left=Math.min(left,p.x);top=Math.min(top,p.y)
+    right=Math.max(right,p.x);bottom=Math.max(bottom,p.y)
+  }
+  return {left,top,right,bottom}
+}
+
+/** 只融合与新轮廓直接有面积交集的标注，点和边接触不算重叠。 */
+export function mergeOverlappingPolygons(points: Point[], candidates: { index: number; polygon: Point[] }[]) {
+  const asPolygon = (ring: Point[]): Polygon => [ring.map(({x,y})=>[x,y])]
+  const bounds=polygonBounds(points)
+  const drawing=asPolygon(points)
+  const indices:number[]=[]
+  const overlapping:Polygon[]=[]
+
+  for (const {index,polygon} of candidates) {
+    const other=polygonBounds(polygon)
+    if (other.left>=bounds.right || other.right<=bounds.left ||
+        other.top>=bounds.bottom || other.bottom<=bounds.top) continue
+    const shape=asPolygon(polygon)
+    if (!polygonClipping.intersection(drawing,shape).length) continue
+    overlapping.push(shape)
+    indices.push(index)
+  }
+  if (!indices.length) return null
+
+  const union=polygonClipping.union(drawing,...overlapping)
+  // 保存格式只有一条轮廓。遇到孔洞或分离轮廓时保留原标注，避免改变标注区域。
+  if (union.length!==1 || union[0].length!==1) throw new Error('并集无法用单条轮廓保存')
+  return { indices, polygon:union[0][0].slice(0,-1).map(([x,y])=>({x,y})) }
 }
 
 /** 框选碰到轮廓即选中，包括边相交和框选区域完全落在对象内部。 */

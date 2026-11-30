@@ -23,6 +23,17 @@ export interface ImageListResponse {
   items: ImageInfo[]
 }
 
+export type ImageListFilter = 'all' | 'ok' | 'labeled' | 'unlabeled'
+
+interface ImageListParams {
+  page?: number
+  page_size?: number
+  status?: string
+  class_id?: number
+  class_ids?: string
+  classification_filter?: Exclude<ImageListFilter, 'all'>
+}
+
 export interface ImageUploadResponse {
   items: ImageInfo[]
   uploaded: number
@@ -40,7 +51,7 @@ export interface FolderLabelResponse {
 }
 
 export const imageApi = {
-  list: (projectId: number, params?: { page?: number; page_size?: number; status?: string; class_id?: number; class_ids?: string }) =>
+  list: (projectId: number, params?: ImageListParams) =>
     api.get<ImageListResponse>(`/projects/${projectId}/images`, { params }),
 
   upload: (projectId: number, files: File[], onProgress?: (pct: number) => void, autoLabelByFolder = false) => {
