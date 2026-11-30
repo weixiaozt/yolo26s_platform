@@ -222,6 +222,9 @@ def run_training_pipeline(self, task_id: int):
 
         # 保存类别信息到 config（供后续继承训练时校验）
         config["class_names"] = class_names
+        if task_type in ("det", "obb"):
+            key = "detection_class_mapping" if task_type == "det" else "obb_class_mapping"
+            config[key] = dataset_result["export_stats"]["class_mapping"]
         if task_type == "cls":
             config["classification_class_mapping"] = dataset_result.get("class_mapping", [])
             config["classification_dataset_folders"] = dataset_result.get("class_folder_names", [])

@@ -159,6 +159,13 @@ def _merge_close_polygons_by_class(annotations, class_map, img_w, img_h,
     return out
 
 
+def _yolo_class_order(project_id: int, db: Session) -> tuple[dict[int, int], list[str]]:
+    """数据库编号只决定类别顺序；YOLO 下标从零连续排列。"""
+    classes = db.query(DefectClass).filter(DefectClass.project_id == project_id).all()
+    ordered = sorted(classes, key=lambda dc: (dc.class_index, dc.id))
+    return {dc.id: i for i, dc in enumerate(ordered)}, [dc.name for dc in ordered]
+
+
 def build_dataset_from_db(
     project_id: int,
     output_dir: str,
@@ -192,12 +199,7 @@ def build_dataset_from_db(
     if not project:
         raise ValueError(f"项目不存在: {project_id}")
 
-    # 查询类别映射: defect_class.id → class_index
-    class_map = {}
-    classes = db.query(DefectClass).filter(DefectClass.project_id == project_id).all()
-    for dc in classes:
-        class_map[dc.id] = dc.class_index
-    class_names = [dc.name for dc in sorted(classes, key=lambda x: x.class_index)]
+    class_map, class_names = _yolo_class_order(project_id, db)
 
     # 查询图像（只取已标注/已审核的 + 无标注的背景图）
     status_filter = ["labeled", "reviewed"] if not only_reviewed else ["reviewed"]
@@ -318,12 +320,7 @@ def build_detection_dataset_from_db(
     if not project:
         raise ValueError(f"项目不存在: {project_id}")
 
-    # 类别映射
-    class_map = {}
-    classes = db.query(DefectClass).filter(DefectClass.project_id == project_id).all()
-    for dc in classes:
-        class_map[dc.id] = dc.class_index
-    class_names = [dc.name for dc in sorted(classes, key=lambda x: x.class_index)]
+    class_map, class_names = _yolo_class_order(project_id, db)
 
     # 查询图像
     status_filter = ["labeled", "reviewed"] if not only_reviewed else ["reviewed"]
@@ -348,6 +345,7 @@ def build_detection_dataset_from_db(
         "background_images": 0,
         "total_annotations": 0,
         "class_names": class_names,
+        "class_mapping": {str(index): class_id for class_id, index in class_map.items()},
         "class_distribution": {},
     }
 
@@ -571,11 +569,7 @@ def build_obb_dataset_from_db(
     if not project:
         raise ValueError(f"项目不存在: {project_id}")
 
-    class_map = {}
-    classes = db.query(DefectClass).filter(DefectClass.project_id == project_id).all()
-    for dc in classes:
-        class_map[dc.id] = dc.class_index
-    class_names = [dc.name for dc in sorted(classes, key=lambda x: x.class_index)]
+    class_map, class_names = _yolo_class_order(project_id, db)
 
     status_filter = ["labeled", "reviewed"] if not only_reviewed else ["reviewed"]
     images_q = (
@@ -598,6 +592,7 @@ def build_obb_dataset_from_db(
         "background_images": 0,
         "total_annotations": 0,
         "class_names": class_names,
+        "class_mapping": {str(index): class_id for class_id, index in class_map.items()},
         "class_distribution": {},
     }
 
@@ -1060,6 +1055,7 @@ def prepare_full_dataset(
         oversample_factor=oversample_factor,
         bg_keep_ratio=bg_keep_ratio,
         force_train_prefixes=export_stats.get("ok_stems", []),
+        source_key=lambda stem: stem.rsplit("_", 2)[0],
     )
 
     # ---- 强制将 OK 图像（负样本）全部加入训练集 ----

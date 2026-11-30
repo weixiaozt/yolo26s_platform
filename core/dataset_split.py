@@ -21,7 +21,7 @@ import random
 import shutil
 from pathlib import Path
 from typing import Optional, Callable
-from collections import Counter
+from collections import Counter, defaultdict
 
 
 def parse_label_file(label_path: Path) -> list:
@@ -47,6 +47,53 @@ def parse_label_file(label_path: Path) -> list:
     return classes
 
 
+def _split_by_source(labeled, background, source_key, forced, train_ratio, bg_ratio, rng):
+    """选独立的验证原图，优先覆盖稀有类并保留每类至少一张训练原图。"""
+    classes_by_source = defaultdict(set)
+    for stem, classes in labeled:
+        classes_by_source[source_key(stem)].update(classes)
+    counts = Counter(cls for classes in classes_by_source.values() for cls in classes)
+    remaining = counts.copy()
+    candidates = [source for source in classes_by_source if source not in forced]
+    rng.shuffle(candidates)
+    goal = max(1, len(classes_by_source) - int(len(classes_by_source) * train_ratio))
+    val_sources, val_classes = set(), set()
+    while len(val_sources) < goal:
+        eligible = [source for source in candidates if source not in val_sources and
+                    all(remaining[cls] > 1 for cls in classes_by_source[source])]
+        if not eligible:
+            break
+        picked = max(eligible, key=lambda source: (
+            len(classes_by_source[source] - val_classes),
+            sum(1 / counts[cls] for cls in sorted(classes_by_source[source] - val_classes)),
+        ))
+        val_sources.add(picked)
+        val_classes.update(classes_by_source[picked])
+        remaining.subtract(classes_by_source[picked])
+    if not val_sources:
+        raise ValueError("没有可独立划入验证集的分割原图，请补充不同原图的标注样本后再训练")
+
+    train_labeled, val_labeled = [], []
+    for sample in labeled:
+        (val_labeled if source_key(sample[0]) in val_sources else train_labeled).append(sample)
+    train_bg, val_bg, forced_bg = [], [], []
+    for stem in background:
+        source = source_key(stem)
+        if source in forced:
+            forced_bg.append(stem)
+        else:
+            (val_bg if source in val_sources else train_bg).append(stem)
+
+    def sample_background(stems):
+        count = min(len(stems), max(1, int(len(stems) * bg_ratio))) if stems and bg_ratio > 0 else 0
+        return rng.sample(stems, count)
+
+    missing = sorted(counts.keys() - val_classes)
+    print(f"原图划分: 训练 {len(classes_by_source) - len(val_sources)} 张含标注原图, "
+          f"验证 {len(val_sources)} 张含标注原图, 验证集缺少类别 {missing}")
+    return train_labeled, val_labeled, forced_bg + sample_background(train_bg), sample_background(val_bg)
+
+
 def run_dataset_split(
     cropped_dir: str,
     output_dir: str,
@@ -55,7 +102,8 @@ def run_dataset_split(
     bg_keep_ratio: float = 0.10,
     force_train_prefixes: Optional[list[str]] = None,
     random_seed: int = 42,
-    progress_callback: Optional[Callable] = None
+    progress_callback: Optional[Callable] = None,
+    source_key: Optional[Callable[[str], str]] = None,
 ) -> dict:
     """
     执行数据集划分：将子图分为训练集和验证集。
@@ -74,11 +122,12 @@ def run_dataset_split(
         bg_keep_ratio: 背景图保留比例（默认 0.10，即只保留 10%）
         random_seed: 随机种子（保证可复现）
         progress_callback: 进度回调函数 callback(current, total, message)
+        source_key: 由切片名取得原图 ID，使同一原图的切片只出现在一个集合
 
     Returns:
         统计信息字典
     """
-    random.seed(random_seed)
+    rng = random.Random(random_seed)
 
     cropped_dir = Path(cropped_dir)
     img_dir = cropped_dir / "images"
@@ -116,57 +165,63 @@ def run_dataset_split(
     else:
         rare_classes = set()
 
-    # ---- 划分有标注样本 ----
-    random.shuffle(labeled_samples)
-    split_idx = int(len(labeled_samples) * train_ratio)
-    # 确保 val 至少有 1 张（数据太少时）
-    if split_idx >= len(labeled_samples) and len(labeled_samples) > 1:
-        split_idx = len(labeled_samples) - 1
-    train_labeled = labeled_samples[:split_idx]
-    val_labeled = labeled_samples[split_idx:]
-
-    # 小样本工业数据很容易把稀有类别全部随机进训练集，导致 best.pt 的
-    # 验证指标完全看不到该类别。只要该类至少有两个样本，就保证 train/val
-    # 两边都出现（多标签样本移动时保留其全部标签）。
-    for cls_id in all_class_counts:
-        if not any(cls_id in classes for _, classes in val_labeled):
-            candidates = [item for item in train_labeled if cls_id in item[1]]
-            if len(candidates) >= 2:
-                chosen = min(candidates, key=lambda item: (len(set(item[1])), item[0]))
-                train_labeled.remove(chosen)
-                val_labeled.append(chosen)
-        if not any(cls_id in classes for _, classes in train_labeled):
-            candidates = [item for item in val_labeled if cls_id in item[1]]
-            if len(candidates) >= 2:
-                chosen = min(candidates, key=lambda item: (len(set(item[1])), item[0]))
-                val_labeled.remove(chosen)
-                train_labeled.append(chosen)
-
-    # ---- 处理背景样本 ----
-    # 用户明确审核为 OK 的原图滑窗全部进入训练集；其余背景滑窗按比例抽样，
-    # 再划分 train/val，让验证指标能够反映假阳性。
-    prefixes = tuple(force_train_prefixes or [])
-    if prefixes:
-        forced_bg = [
-            stem for stem in background_samples
-            if any(stem == prefix or stem.startswith(f"{prefix}_") for prefix in prefixes)
-        ]
-        forced_bg_set = set(forced_bg)
-        regular_bg = [stem for stem in background_samples if stem not in forced_bg_set]
+    if source_key is not None:
+        train_labeled, val_labeled, train_bg, val_bg = _split_by_source(
+            labeled_samples, background_samples, source_key, set(force_train_prefixes or ()),
+            train_ratio, bg_keep_ratio, rng,
+        )
     else:
-        forced_bg = []
-        regular_bg = list(background_samples)
-    random.shuffle(regular_bg)
-    bg_keep_count = int(len(regular_bg) * bg_keep_ratio)
-    if bg_keep_ratio > 0 and regular_bg and bg_keep_count == 0:
-        bg_keep_count = 1
-    kept_bg = regular_bg[:bg_keep_count]
-    if len(kept_bg) >= 2 and train_ratio < 1.0:
-        bg_split_idx = min(len(kept_bg) - 1, max(1, int(len(kept_bg) * train_ratio)))
-    else:
-        bg_split_idx = len(kept_bg)
-    train_bg = forced_bg + kept_bg[:bg_split_idx]
-    val_bg = kept_bg[bg_split_idx:]
+        # ---- 划分有标注样本 ----
+        rng.shuffle(labeled_samples)
+        split_idx = int(len(labeled_samples) * train_ratio)
+        # 确保 val 至少有 1 张（数据太少时）
+        if split_idx >= len(labeled_samples) and len(labeled_samples) > 1:
+            split_idx = len(labeled_samples) - 1
+        train_labeled = labeled_samples[:split_idx]
+        val_labeled = labeled_samples[split_idx:]
+
+        # 小样本工业数据很容易把稀有类别全部随机进训练集，导致 best.pt 的
+        # 验证指标完全看不到该类别。只要该类至少有两个样本，就保证 train/val
+        # 两边都出现（多标签样本移动时保留其全部标签）。
+        for cls_id in all_class_counts:
+            if not any(cls_id in classes for _, classes in val_labeled):
+                candidates = [item for item in train_labeled if cls_id in item[1]]
+                if len(candidates) >= 2:
+                    chosen = min(candidates, key=lambda item: (len(set(item[1])), item[0]))
+                    train_labeled.remove(chosen)
+                    val_labeled.append(chosen)
+            if not any(cls_id in classes for _, classes in train_labeled):
+                candidates = [item for item in val_labeled if cls_id in item[1]]
+                if len(candidates) >= 2:
+                    chosen = min(candidates, key=lambda item: (len(set(item[1])), item[0]))
+                    val_labeled.remove(chosen)
+                    train_labeled.append(chosen)
+
+        # ---- 处理背景样本 ----
+        # 用户明确审核为 OK 的原图滑窗全部进入训练集；其余背景滑窗按比例抽样，
+        # 再划分 train/val，让验证指标能够反映假阳性。
+        prefixes = tuple(force_train_prefixes or [])
+        if prefixes:
+            forced_bg = [
+                stem for stem in background_samples
+                if any(stem == prefix or stem.startswith(f"{prefix}_") for prefix in prefixes)
+            ]
+            forced_bg_set = set(forced_bg)
+            regular_bg = [stem for stem in background_samples if stem not in forced_bg_set]
+        else:
+            forced_bg = []
+            regular_bg = list(background_samples)
+        rng.shuffle(regular_bg)
+        bg_keep_count = int(len(regular_bg) * bg_keep_ratio)
+        if bg_keep_ratio > 0 and regular_bg and bg_keep_count == 0:
+            bg_keep_count = 1
+        kept_bg = regular_bg[:bg_keep_count]
+        if len(kept_bg) >= 2 and train_ratio < 1.0:
+            bg_split_idx = min(len(kept_bg) - 1, max(1, int(len(kept_bg) * train_ratio)))
+        else:
+            bg_split_idx = len(kept_bg)
+        train_bg = forced_bg + kept_bg[:bg_split_idx]
+        val_bg = kept_bg[bg_split_idx:]
 
     # ---- 构建最终的训练集和验证集列表 ----
     train_stems = []

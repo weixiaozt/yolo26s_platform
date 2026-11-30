@@ -224,7 +224,7 @@ def _resolve_class_names(model, project_id: int, db) -> dict:
 
     cls 训练走 ImageFolder，类别 index 是子目录字典序（如 Broken=0, Crack=1, OK=2），
     与 DB class_index（创建顺序）可能不同；用 DB 映射会把 OK 显示成 Crack。
-    seg/det/obb 的 dataset.yaml 按 DB class_index 写，两边一致。
+    新训练的目标检测、分割、旋转检测也会用连续下标，优先读取权重记录的类别名。
     """
     cn = {}
     mn = getattr(model, "names", None)
@@ -688,6 +688,19 @@ def _class_maps(project_id: int, db: Session):
     }
 
 
+def _annotation_prediction_class_id(cls_idx, task_type, config, maps, seg_names):
+    if task_type == "seg" and seg_names:
+        return maps["name_to_id"].get(seg_names.get(cls_idx))
+    if task_type in ("det", "obb"):
+        key = "detection_class_mapping" if task_type == "det" else "obb_class_mapping"
+        if key in config:
+            dense = config[key]
+            class_id = dense.get(str(cls_idx)) if isinstance(dense, dict) else None
+            return class_id if class_id in maps["id_to_name"] else None
+    # 历史任务没有导出映射，按原项目编号解释，不能套用新模型的连续下标。
+    return maps["index_to_id"].get(cls_idx)
+
+
 def _box_polygon(x1, y1, x2, y2, w, h):
     return [
         {"x": max(0, min(1, float(x1) / w)), "y": max(0, min(1, float(y1) / h))},
@@ -750,6 +763,8 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
     h, w = img_array.shape[:2]
     maps = _class_maps(project_id, db)
     model = _get_model(mp, task_type=task_type, device=device)
+    seg_names = _resolve_class_names(model, project_id, db) if task_type == "seg" else {}
+    task_config = (task.config or {}) if task else {}
 
     annotations = []
     skipped = 0
@@ -765,7 +780,7 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
             for poly_px, cls_idx, conf in zip(polys, cls_ids, confs):
                 if float(conf) < conf_threshold:
                     continue
-                class_id = maps["index_to_id"].get(int(cls_idx))
+                class_id = _annotation_prediction_class_id(int(cls_idx), task_type, task_config, maps, seg_names)
                 if not class_id:
                     skipped += 1
                     continue
@@ -810,7 +825,7 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
             if float(result["scores"][i]) < conf_threshold:
                 continue
             cls_idx = int(result["classes"][i])
-            class_id = maps["index_to_id"].get(cls_idx)
+            class_id = _annotation_prediction_class_id(cls_idx, task_type, task_config, maps, seg_names)
             if not class_id:
                 skipped += 1
                 continue
