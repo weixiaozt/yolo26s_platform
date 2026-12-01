@@ -234,6 +234,9 @@ cd /d D:\\vp-vision
 set PYTHONPATH=D:\\vp-vision\\app
 set VPVISION_LICENSE_REQUIRED=False
 D:\\vp-vision\\venv\\Scripts\\python.exe -c "import server.main; import core.train; print('backend import ok')"
+if errorlevel 1 exit /b 1
+D:\\vp-vision\\venv\\Scripts\\python.exe -m server.services.filesystem_queue_probe
+if errorlevel 1 exit /b 1
 pause
 """,
     )
@@ -370,6 +373,9 @@ def main() -> None:
 
     if not PYTHON.exists():
         raise SystemExit(f"missing venv python: {PYTHON}")
+
+    if not args.skip_venv:
+        run([str(PYTHON), "-m", "server.services.filesystem_queue_probe"])
 
     if not args.skip_web_build:
         run(["npm", "run", "build"], cwd=ROOT / "web")

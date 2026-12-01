@@ -14,7 +14,7 @@ from ..database import get_db
 from ..models.image import Image
 from ..models.annotation import Annotation
 from ..models.defect_class import DefectClass
-from ..schemas.annotation import AnnotationOut, AnnotationBatchSave
+from ..schemas.annotation import AnnotationOut, AnnotationBatchSave, InferenceAnnotationAppendOut
 
 router = APIRouter(prefix="/api", tags=["标注管理"])
 
@@ -35,6 +35,22 @@ def _annotation_to_out(ann: Annotation) -> AnnotationOut:
         updated_at=ann.updated_at,
         class_name=dc.name if dc else None,
         class_color=dc.color if dc else None,
+    )
+
+
+def _validate_classes(image: Image, body: AnnotationBatchSave, db: Session):
+    valid_ids = {cid for (cid,) in db.query(DefectClass.id).filter(DefectClass.project_id == image.project_id)}
+    for ann in body.annotations:
+        if ann.class_id not in valid_ids:
+            raise HTTPException(status_code=400, detail=f"class_id {ann.class_id} 不属于项目 {image.project_id}")
+
+
+def _new_annotation(image_id: int, ann_data, annotator: str | None):
+    return Annotation(
+        image_id=image_id, class_id=ann_data.class_id,
+        polygon=[{"x": p.x, "y": p.y} for p in ann_data.polygon],
+        area=ann_data.area, bbox=ann_data.bbox,
+        created_by=annotator or ann_data.created_by, confidence=ann_data.confidence,
     )
 
 
@@ -70,39 +86,17 @@ def save_annotations(
         3. 事务内：删除旧标注 → 插入新标注
         4. 更新图像状态为 labeling/labeled
     """
-    image = db.query(Image).filter(Image.id == image_id).first()
+    image = db.query(Image).filter(Image.id == image_id).with_for_update().first()
     if not image:
         raise HTTPException(status_code=404, detail="图像不存在")
 
     # 验证 class_id 合法性
-    valid_class_ids = set(
-        cid for (cid,) in
-        db.query(DefectClass.id).filter(DefectClass.project_id == image.project_id).all()
-    )
-    for ann in body.annotations:
-        if ann.class_id not in valid_class_ids:
-            raise HTTPException(
-                status_code=400,
-                detail=f"class_id {ann.class_id} 不属于项目 {image.project_id}"
-            )
+    _validate_classes(image, body, db)
 
     # 事务：删旧 → 插新
     db.query(Annotation).filter(Annotation.image_id == image_id).delete()
 
-    new_annotations = []
-    for ann_data in body.annotations:
-        ann = Annotation(
-            image_id=image_id,
-            class_id=ann_data.class_id,
-            polygon=[{"x": p.x, "y": p.y} for p in ann_data.polygon],
-            area=ann_data.area,
-            bbox=ann_data.bbox,
-            created_by=body.annotator or ann_data.created_by,
-            confidence=ann_data.confidence,
-        )
-        db.add(ann)
-        db.flush()
-        new_annotations.append(ann)
+    db.add_all(_new_annotation(image_id, ann, body.annotator) for ann in body.annotations)
 
     # 更新图像状态
     if len(body.annotations) > 0:
@@ -123,6 +117,51 @@ def save_annotations(
         .all()
     )
     return [_annotation_to_out(ann) for ann in result]
+
+
+def _inference_key(annotation: Annotation):
+    """Identify repeated results without merging different shapes of the same class."""
+    try:
+        coordinates = [([p['x'],p['y']] if isinstance(p, dict) else p) for p in annotation.polygon]
+        ring = [(round(float(x),6),round(float(y),6)) for x,y in coordinates]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(ring)>1 and ring[0]==ring[-1]:
+        ring.pop()
+    if len(ring)<3:
+        return None
+    def rotated(points):
+        start=min(range(len(points)),key=points.__getitem__)
+        return tuple(points[start:]+points[:start])
+    return annotation.class_id, min(rotated(ring),rotated(ring[::-1]))
+
+
+@router.post('/images/{image_id}/annotations/append-inference', response_model=InferenceAnnotationAppendOut)
+def append_inference_annotations(image_id: int, body: AnnotationBatchSave, db: Session = Depends(get_db)):
+    """Add predictions atomically, preserving manual annotations and reviewed OK images."""
+    image = db.query(Image).filter(Image.id == image_id).with_for_update().first()
+    if image is None:
+        raise HTTPException(status_code=404, detail='图像不存在')
+    rows = db.query(Annotation).filter(Annotation.image_id == image_id).order_by(Annotation.id).all()
+    added = []
+    if image.status != 'reviewed':
+        _validate_classes(image,body,db)
+        seen = {_inference_key(ann) for ann in rows}
+        for data in body.annotations:
+            ann = _new_annotation(image_id,data,body.annotator)
+            key = _inference_key(ann)
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            added.append(ann)
+        if added:
+            db.add_all(added)
+            image.status = 'labeled'
+            db.flush()
+    output = InferenceAnnotationAppendOut(status=image.status,appended=len(added),
+                                         annotations=[_annotation_to_out(ann) for ann in rows+added])
+    db.commit()
+    return output
 
 
 @router.delete("/annotations/{annotation_id}", status_code=204)

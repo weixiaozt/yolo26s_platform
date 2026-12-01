@@ -5,6 +5,7 @@
 
 import logging
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -53,7 +54,22 @@ def create_train_task(
 
     # 提交 Celery 异步任务
     from ..tasks.train_task import run_training_pipeline
-    celery_result = run_training_pipeline.delay(task.id)
+    task_id = task.id
+    try:
+        celery_result = run_training_pipeline.delay(task_id)
+    except Exception:
+        log.exception("Could not dispatch training task %s", task_id)
+        db.rollback()
+        changed = (db.query(TrainTask).filter(TrainTask.id == task_id, TrainTask.status == "pending")
+                   .update({"status":"failed", "finished_at":datetime.now(),
+                            "error_message":"训练队列不可用，任务未能投递，请稍后重试。"}, synchronize_session=False))
+        db.commit()
+        # Broker acknowledgement can be lost even after a worker has started the task.
+        if not changed:
+            current = db.get(TrainTask, task_id)
+            if current and current.status in ("preparing", "training", "exporting", "completed"):
+                return current
+        raise HTTPException(status_code=503, detail="训练队列不可用，任务未能投递，请稍后重试。")
     task.celery_task_id = celery_result.id
     db.commit()
     db.refresh(task)

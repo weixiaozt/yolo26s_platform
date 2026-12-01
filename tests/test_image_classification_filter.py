@@ -6,11 +6,31 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from server.database import Base
-from server.models import DefectClass, Image, Project
+from server.models import Annotation, DefectClass, Image, Project
 from server.routers.images import list_images
 
 
 class ClassificationImageFilterTests(unittest.TestCase):
+    def test_instance_list_can_include_unique_annotated_categories(self):
+        engine = create_engine('sqlite://')
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            project = Project(name='Category list',task_type='seg')
+            db.add(project)
+            db.flush()
+            first = DefectClass(project_id=project.id,name='Crack',class_index=0)
+            second = DefectClass(project_id=project.id,name='Stain',class_index=1)
+            mixed = Image(project_id=project.id,filename='mixed',file_path='mixed')
+            empty = Image(project_id=project.id,filename='empty',file_path='empty')
+            db.add_all([first,second,mixed,empty])
+            db.flush()
+            db.add_all([Annotation(image_id=mixed.id,class_id=c.id,polygon=[]) for c in (first,first,second)])
+            db.commit()
+            result = list_images(project.id,1,50,None,None,None,db,include_annotation_classes=True)
+            items = {i.filename:(i.annotation_count,i.annotation_class_ids) for i in result.items}
+            self.assertEqual(items, {'mixed':(3,[first.id,second.id]),'empty':(0,[])})
+
     def test_status_groups_and_legacy_api(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)

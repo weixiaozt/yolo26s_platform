@@ -4,7 +4,7 @@
     <div class="top-bar">
       <div class="top-left">
         <el-button text @click="router.push(`/project/${id}`)"><el-icon><ArrowLeft /></el-icon></el-button>
-        <b>在线推断</b>
+        <b>在线推理</b>
         <el-radio-group v-model="viewLayout" size="small" style="margin-left:14px">
           <el-radio-button label="list">列表</el-radio-button>
           <el-radio-button label="grid">网格</el-radio-button>
@@ -120,82 +120,44 @@
                 <span style="margin-left:12px;color:#aaa">滚轮缩放 · 拖拽移动 · 双击还原</span>
               </div>
             </div>
-            <div v-if="viewMode!=='compare'" class="img-container" ref="imgContainer"
-                @wheel.prevent="onWheel" @mousedown="onDragStart" @dblclick="resetZoom">
-              <div class="view-status-badge" :class="currentStatusClass">{{ currentStatusText }}</div>
-              <img :src="currentSrc" class="zoom-img" :style="imgStyle" draggable="false" />
-            </div>
-            <div v-else class="compare-container">
-              <div class="cmp-cell" v-for="v in ['original','overlay','mask']" :key="v">
-                <div class="cmp-label">{{ {original:'原图',overlay:'检测结果',mask:'Mask'}[v] }}</div>
-                <div class="cmp-img-wrap" @wheel.prevent="e=>onWheelCmp(e,v)" @mousedown="e=>onDragStartCmp(e,v)" @dblclick="resetZoomCmp(v)">
-                  <img :src="(current as any)[v+'_url']" class="zoom-img" :style="cmpStyles[v]" draggable="false" />
+            <div class="preview-stage">
+              <div v-if="viewMode!=='compare'" class="img-container" ref="imgContainer"
+                  @wheel.prevent="onWheel" @mousedown="onDragStart" @dblclick="resetZoom">
+                <div v-if="!current.detections.length" class="view-status-badge" :class="currentStatusClass">{{ currentStatusText }}</div>
+                <img :src="currentSrc" class="zoom-img" :style="imgStyle" draggable="false" />
+              </div>
+              <div v-else class="compare-container">
+                <div class="cmp-cell" v-for="v in ['original','overlay','mask']" :key="v">
+                  <div class="cmp-label">{{ {original:'原图',overlay:'检测结果',mask:'Mask'}[v] }}</div>
+                  <div class="cmp-img-wrap" @wheel.prevent="e=>onWheelCmp(e,v)" @mousedown="e=>onDragStartCmp(e,v)" @dblclick="resetZoomCmp(v)">
+                    <img :src="(current as any)[v+'_url']" class="zoom-img" :style="cmpStyles[v]" draggable="false" />
+                  </div>
                 </div>
               </div>
-            </div>
-            <!-- 检测详情 -->
-            <div v-if="!isCls && !isObb && current.detections.length>0" class="detail-bar">
-              <div class="detail-header">
-                <div>
-                  <b>检测详情</b>
-                  <span>共 {{ current.detections.length }} 条</span>
+
+              <aside v-if="current.detections.length" class="detail-panel" aria-labelledby="inference-detail-title">
+                <div class="detail-header">
+                  <b id="inference-detail-title">{{ isCls ? '分类详情' : isObb ? '旋转框详情' : '检测详情' }}</b>
+                  <span>{{ isCls ? 'Top-' + current.detections.length : '共 ' + current.detections.length + ' 条' }}</span>
                 </div>
-                <div class="detail-meta">
-                  <span>{{ current.inference_time }}s</span>
-                  <span>{{ current.device }}</span>
-                  <span :title="current.filename">{{ current.filename }}</span>
-                </div>
-              </div>
-              <el-table :data="current.detections" stripe size="small" style="width:100%">
-                <el-table-column type="index" label="#" width="45" />
-                <el-table-column label="类别" width="90"><template #default="{row}"><el-tag size="small">{{ row.class_name || ('C' + row.class_id) }}</el-tag></template></el-table-column>
-                <el-table-column label="置信度" width="80"><template #default="{row}"><b :style="{color:row.confidence>0.5?'#67C23A':'#E6A23C'}">{{(row.confidence*100).toFixed(1)}}%</b></template></el-table-column>
-                <el-table-column label="位置"><template #default="{row}"><span v-if="row.bbox">({{row.bbox.x1}},{{row.bbox.y1}})→({{row.bbox.x2}},{{row.bbox.y2}})</span><span v-else>—</span></template></el-table-column>
-                <el-table-column label="尺寸" width="90"><template #default="{row}"><span v-if="row.bbox">{{row.bbox.x2-row.bbox.x1}}×{{row.bbox.y2-row.bbox.y1}}</span><span v-else>—</span></template></el-table-column>
-              </el-table>
-            </div>
-            <div v-else-if="isObb && current.detections.length>0" class="detail-bar">
-              <div class="detail-header">
-                <div>
-                  <b>旋转框详情</b>
-                  <span>共 {{ current.detections.length }} 条</span>
-                </div>
-                <div class="detail-meta">
-                  <span>{{ current.inference_time }}s</span>
-                  <span>{{ current.device }}</span>
-                  <span :title="current.filename">{{ current.filename }}</span>
-                </div>
-              </div>
-              <el-table :data="current.detections" stripe size="small" style="width:100%">
-                <el-table-column type="index" label="#" width="45" />
-                <el-table-column label="类别" width="100"><template #default="{row}"><el-tag size="small">{{ row.class_name || ('C' + row.class_id) }}</el-tag></template></el-table-column>
-                <el-table-column label="置信度" width="80"><template #default="{row}"><b :style="{color:row.confidence>0.5?'#67C23A':'#E6A23C'}">{{(row.confidence*100).toFixed(1)}}%</b></template></el-table-column>
-                <el-table-column label="中心" width="120"><template #default="{row}">{{ obbCenter(row) }}</template></el-table-column>
-                <el-table-column label="尺寸" width="100"><template #default="{row}">{{ obbSize(row) }}</template></el-table-column>
-                <el-table-column label="角度" width="80"><template #default="{row}">{{ obbAngle(row) }}°</template></el-table-column>
-                <el-table-column label="4 角点">
-                  <template #default="{row}"><span v-if="row.polygon" style="font-size:11px;color:#909399">{{ row.polygon.map((p:any)=>`(${Math.round(p.x)},${Math.round(p.y)})`).join(' → ') }}</span></template>
-                </el-table-column>
-              </el-table>
-            </div>
-            <div v-else-if="isCls && current.detections.length>0" class="detail-bar">
-              <div class="detail-header">
-                <div>
-                  <b>分类详情</b>
-                  <span>Top-{{ current.detections.length }}</span>
-                </div>
-                <div class="detail-meta">
-                  <span>{{ current.inference_time }}s</span>
-                  <span>{{ current.device }}</span>
-                  <span :title="current.filename">{{ current.filename }}</span>
-                </div>
-              </div>
-              <el-table :data="current.detections" stripe size="small" style="width:100%">
-                <el-table-column type="index" label="Rank" width="60"><template #default="{$index}">Top-{{ $index + 1 }}</template></el-table-column>
-                <el-table-column label="类别" width="120"><template #default="{row}"><el-tag size="small">{{ row.class_name || ('C' + row.class_id) }}</el-tag></template></el-table-column>
-                <el-table-column label="置信度" width="100"><template #default="{row}"><b :style="{color:row.confidence>0.5?'#67C23A':'#E6A23C'}">{{(row.confidence*100).toFixed(2)}}%</b></template></el-table-column>
-                <el-table-column label="概率分布"><template #default="{row}"><el-progress :percentage="+(row.confidence*100).toFixed(1)" :stroke-width="14" :color="row.confidence>0.5?'#67C23A':'#E6A23C'" :show-text="false" /></template></el-table-column>
-              </el-table>
+                <ol class="detail-list">
+                  <li v-for="(row, index) in current.detections" :key="index" class="detail-item">
+                    <div class="detail-item-title">
+                      <span class="detail-index">{{ isCls ? 'Top-' : '#' }}{{ index + 1 }}</span>
+                      <strong>{{ detectionName(row) }}</strong>
+                      <span class="detail-confidence">{{ (row.confidence*100).toFixed(isCls ? 2 : 1) }}%</span>
+                    </div>
+                    <div v-if="isObb" class="detail-geometry">
+                      <div>中心 {{ obbCenter(row) }} · {{ obbSize(row) }} · {{ obbAngle(row) }}°</div>
+                      <div v-if="row.polygon">角点 {{ row.polygon.map(p => '(' + Math.round(p.x) + ',' + Math.round(p.y) + ')').join(' → ') }}</div>
+                    </div>
+                    <div v-else-if="row.bbox" class="detail-geometry">
+                      <div>位置 ({{ row.bbox.x1 }},{{ row.bbox.y1 }}) → ({{ row.bbox.x2 }},{{ row.bbox.y2 }})</div>
+                      <div>尺寸 {{ row.bbox.x2-row.bbox.x1 }} × {{ row.bbox.y2-row.bbox.y1 }}</div>
+                    </div>
+                  </li>
+                </ol>
+              </aside>
             </div>
           </template>
           <div v-else class="empty-state">
@@ -368,12 +330,13 @@
     </el-dialog>
 
     <!-- 推理训练图 dialog -->
-    <el-dialog v-model="showProjectImagesDialog" title="推理训练图（查过拟合）" width="500px">
+    <el-dialog v-model="showProjectImagesDialog" title="推理训练图" width="500px">
       <el-form label-width="100px">
         <el-form-item label="范围">
           <el-radio-group v-model="piStatus">
-            <el-radio label="labeled">所有已标注</el-radio>
-            <el-radio label="reviewed">仅已审核</el-radio>
+            <el-radio label="all">全部</el-radio>
+            <el-radio label="unlabeled">未标注</el-radio>
+            <el-radio label="labeled">已标注</el-radio>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="数量上限">
@@ -461,7 +424,7 @@ const cropMsg = ref('正在准备推理结果与缺陷区域...')
 
 // 推理训练图 dialog
 const showProjectImagesDialog = ref(false)
-const piStatus = ref<'labeled'|'reviewed'>('labeled')
+const piStatus = ref<'all'|'unlabeled'|'labeled'>('all')
 const piLimit = ref(100)
 const piSample = ref(true)
 
@@ -513,6 +476,12 @@ function obbAngle(row: Det): string {
   return deg.toFixed(1)
 }
 
+function detectionName(row: Det): string {
+  const name = row.class_name?.trim()
+  if (name && !/^c\d+$/i.test(name)) return name
+  return projectClasses.value.find(c => c.class_index === row.class_id)?.name || `类别 ${row.class_id}`
+}
+
 const currentSrc = computed(() => {
   if (!current.value) return ''
   if (isCls.value) return current.value.original_url
@@ -526,9 +495,9 @@ function clsTop1(r: Rec | null): Det | null {
   if (!r || !r.detections || r.detections.length === 0) return null
   return r.detections[0]
 }
-function clsTop1Name(r: Rec | null): string { const d = clsTop1(r); return d ? (d.class_name || ('C' + d.class_id)) : '-' }
+function clsTop1Name(r: Rec | null): string { const d = clsTop1(r); return d ? detectionName(d) : '-' }
 function clsTop1Conf(r: Rec | null): number { const d = clsTop1(r); return d ? d.confidence : 0 }
-function clsLabelOf(r: Rec): string { const d = clsTop1(r); if (!d) return '-'; return `${d.class_name || ('C' + d.class_id)} ${(d.confidence*100).toFixed(1)}%` }
+function clsLabelOf(r: Rec): string { const d = clsTop1(r); if (!d) return '-'; return `${detectionName(d)} ${(d.confidence*100).toFixed(1)}%` }
 const _clsColors = ['#F56C6C','#67C23A','#E6A23C','#409EFF','#9254DE','#13C2C2','#FA541C','#A0D911']
 function clsColorOf(r: Rec | null): string { const d = clsTop1(r); if (!d) return '#909399'; return _clsColors[(d.class_id ?? 0) % _clsColors.length] }
 
@@ -919,11 +888,12 @@ function openLightbox(r: Rec) { lightboxRec.value = r; lightboxOpen.value = true
 .hp-item:hover .hp-del { opacity:1; }
 .hp-empty { text-align:center; color:#c0c4cc; padding:40px 0; font-size:13px; }
 
-.viewer { flex:1; display:flex; flex-direction:column; overflow:auto; }
+.viewer { flex:1; min-width:0; display:flex; flex-direction:column; overflow:auto; }
 .view-bar { display:flex; justify-content:space-between; align-items:center; padding:8px 14px; background:#fff; border-bottom:1px solid #e4e7ed; flex-shrink:0; gap:12px; flex-wrap:wrap; }
 .view-stats { font-size:12px; color:#909399; }
 .cls-top1 { display:flex; align-items:center; font-size:13px; font-weight:600; color:#303133; }
-.img-container { position:relative; flex:1 0 360px; min-height:360px; overflow:hidden; background:#111; display:flex; justify-content:center; align-items:center; user-select:none; }
+.preview-stage { display:flex; flex:1 0 360px; min-height:360px; background:#111; overflow:hidden; }
+.img-container { position:relative; flex:1; min-width:0; overflow:hidden; display:flex; justify-content:center; align-items:center; user-select:none; }
 .view-status-badge {
   position:absolute;
   top:12px;
@@ -939,46 +909,30 @@ function openLightbox(r: Rec) { lightboxRec.value = r; lightboxOpen.value = true
 .view-status-badge.ok { background:#16a34a; }
 .view-status-badge.danger { background:#dc2626; }
 .zoom-img { max-width:100%; max-height:100%; object-fit:contain; transform-origin:center center; transition:none; }
-.compare-container { flex:1 0 360px; min-height:360px; display:grid; grid-template-columns:1fr 1fr 1fr; gap:4px; background:#111; overflow:hidden; }
+.compare-container { flex:1; min-width:0; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; overflow:hidden; }
 .cmp-cell { display:flex; flex-direction:column; min-height:0; overflow:hidden; }
 .cmp-label { text-align:center; font-size:11px; color:#888; padding:4px 0; background:#1a1a1a; flex-shrink:0; }
 .cmp-img-wrap { flex:1; overflow:hidden; display:flex; justify-content:center; align-items:center; user-select:none; }
-.detail-bar { padding:10px 14px 12px; background:#fff; border-top:1px solid #e4e7ed; flex-shrink:0; overflow:visible; }
+.detail-panel { width:clamp(175px,28%,252px); flex-shrink:0; margin:12px 12px 12px 6px; min-height:0; display:flex; flex-direction:column; color:#f2f4f8; }
 .detail-header {
   display:flex;
   align-items:center;
   justify-content:space-between;
-  gap:16px;
-  margin-bottom:8px;
-  color:#303133;
+  gap:8px;
+  padding:10px 11px;
+  background:#242930;
+  border:1px solid #3b414a;
+  border-radius:7px 7px 0 0;
 }
-.detail-header b {
-  font-size:13px;
-}
-.detail-header span {
-  color:#909399;
-  font-size:12px;
-  margin-left:8px;
-}
-.detail-meta {
-  min-width:0;
-  display:flex;
-  align-items:center;
-  justify-content:flex-end;
-  gap:12px;
-  color:#909399;
-  font-size:12px;
-}
-.detail-meta span {
-  min-width:0;
-  margin-left:0;
-  overflow:hidden;
-  text-overflow:ellipsis;
-  white-space:nowrap;
-}
-.detail-meta span:last-child {
-  max-width:360px;
-}
+.detail-header b { font-size:13px; }
+.detail-header span, .detail-index { color:#c6cbd4; font-size:12px; }
+.detail-list { margin:0; padding:0; min-height:0; overflow-y:auto; overscroll-behavior:contain; list-style:none; background:#1a1e24; border:1px solid #3b414a; border-top:0; border-radius:0 0 7px 7px; }
+.detail-item { padding:9px 11px; border-bottom:1px solid #333a44; }
+.detail-item:last-child { border-bottom:0; }
+.detail-item-title { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:baseline; gap:6px; font-size:13px; }
+.detail-item-title strong { overflow-wrap:anywhere; }
+.detail-confidence { color:#d6eaff; font-weight:600; }
+.detail-geometry { color:#cbd0da; font-size:11px; line-height:1.5; margin-top:3px; overflow-wrap:anywhere; }
 .empty-state { flex:1; display:flex; justify-content:center; align-items:center; }
 
 .inspector-panel {

@@ -117,7 +117,7 @@ def run_training_pipeline(self, task_id: int):
     config = {}
 
     try:
-        task = db.query(TrainTask).filter(TrainTask.id == task_id).first()
+        task = db.query(TrainTask).filter(TrainTask.id == task_id).with_for_update().first()
         if not task:
             return {"error": f"Task {task_id} not found"}
 

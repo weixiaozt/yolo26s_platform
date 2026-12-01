@@ -42,3 +42,9 @@ class AnnotationBatchSave(BaseModel):
     """
     annotations: list[AnnotationCreate]
     annotator: Optional[str] = None
+
+
+class InferenceAnnotationAppendOut(BaseModel):
+    status: str
+    appended: int
+    annotations: list[AnnotationOut]

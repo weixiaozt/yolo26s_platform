@@ -27,6 +27,7 @@
 
 import time
 from core.model_modes import use_native_pytorch_head
+from core.inference_labels import detection_label, draw_detection_labels, readable_detection_color
 
 import cv2
 import numpy as np
@@ -266,6 +267,7 @@ def infer_single_image(
     use_morphology: bool = False,
     dilate_kernel: int = 3,
     erode_kernel: int = 3,
+    class_names: Optional[Dict[int, str]] = None,
 ) -> Dict:
     """
     对单张大图进行滑窗推断，返回合并后的检测结果。
@@ -445,9 +447,9 @@ def infer_single_image(
         final_masks = trimmed_masks
 
     # ---- 生成可视化图像（使用原图而非形态学三通道图，避免色差）----
-    overlay = _draw_overlay(display_image, final_boxes, final_scores, final_classes, final_masks)
+    overlay = _draw_overlay(display_image, final_boxes, final_scores, final_classes, final_masks, class_names)
     # 同时生成形态学三通道叠加图（供用户切换查看）
-    overlay_morph = _draw_overlay(image_3ch, final_boxes, final_scores, final_classes, final_masks) if use_morphology else None
+    overlay_morph = _draw_overlay(image_3ch, final_boxes, final_scores, final_classes, final_masks, class_names) if use_morphology else None
     mask_image = _draw_mask_image(orig_h, orig_w, final_classes, final_masks)
     
     # ---- 计算检测时间 ----
@@ -631,7 +633,8 @@ def _draw_overlay(
     boxes: np.ndarray,
     scores: np.ndarray,
     classes: np.ndarray,
-    masks: list
+    masks: list,
+    class_names: Optional[Dict[int, str]] = None,
 ) -> np.ndarray:
     """
     在原图上绘制检测框和半透明 Mask 叠加。
@@ -648,6 +651,7 @@ def _draw_overlay(
     """
     overlay = image.copy()
     h, w = overlay.shape[:2]
+    labels = []
 
     for i in range(len(boxes)):
         cls_id = int(classes[i])
@@ -669,16 +673,14 @@ def _draw_overlay(
         x1, y1, x2, y2 = boxes[i].astype(int)
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(w, x2), min(h, y2)
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), color, 2)
+        outline = readable_detection_color(color)
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), outline, 2)
 
         # 绘制标签
-        label = f"C{cls_id} {score:.2f}"
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-        cv2.rectangle(overlay, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
-        cv2.putText(overlay, label, (x1 + 2, y1 - 4),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        text = detection_label((class_names or {}).get(cls_id), cls_id, score)
+        labels.append((x1, y1, outline, text))
 
-    return overlay
+    return draw_detection_labels(overlay, labels) if labels else overlay
 
 
 def _draw_mask_image(

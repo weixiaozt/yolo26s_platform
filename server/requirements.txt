@@ -12,11 +12,13 @@ cryptography>=42.0.0           # MySQL 认证
 # ---- 任务队列 ----
 celery>=5.3.0
 redis>=5.0.0
+pywin32>=306; sys_platform == "win32"  # Windows filesystem broker
 
 # ---- 图像处理 ----
 opencv-python>=4.8.0
 numpy>=1.24.0
 Pillow>=10.0.0
+shapely>=2.0,<3                # 多边形与训练切片求交
 
 # ---- 工具 ----
 pydantic>=2.0.0

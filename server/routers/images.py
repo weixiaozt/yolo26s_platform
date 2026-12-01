@@ -68,7 +68,7 @@ def _class_id_from_folder(rel_path: str, class_name_to_id: dict[str, int]) -> tu
     return None, folders[-1] if folders else None
 
 
-def _image_out(img: Image, annotation_count: int = 0) -> ImageOut:
+def _image_out(img: Image, annotation_count: int = 0, annotation_class_ids: list[int] | None = None) -> ImageOut:
     return ImageOut(
         id=img.id,
         project_id=img.project_id,
@@ -82,6 +82,7 @@ def _image_out(img: Image, annotation_count: int = 0) -> ImageOut:
         reviewer=img.reviewer,
         created_at=img.created_at,
         annotation_count=annotation_count,
+        annotation_class_ids=annotation_class_ids,
         class_id=img.class_id,
     )
 
@@ -246,6 +247,7 @@ def list_images(
         Literal["ok", "labeled", "unlabeled"] | None,
         Query(description="分类标注列表筛选：OK、有标注或未标注"),
     ] = None,
+    include_annotation_classes: Annotated[bool, Query(description="返回每张图实际包含的实例标注类别")] = False,
 ):
     """获取图像列表（分页）"""
     query = db.query(Image).filter(Image.project_id == project_id)
@@ -290,7 +292,16 @@ def list_images(
 
     # 批量查询标注数
     image_ids = [img.id for img in images]
-    if image_ids:
+    ann_classes: dict[int, list[int]] = {}
+    if image_ids and include_annotation_classes:
+        ann_counts = {}
+        groups = (db.query(Annotation.image_id, Annotation.class_id, func.count(Annotation.id))
+                  .filter(Annotation.image_id.in_(image_ids))
+                  .group_by(Annotation.image_id, Annotation.class_id).all())
+        for image_id, annotation_class_id, count in groups:
+            ann_counts[image_id] = ann_counts.get(image_id, 0) + count
+            ann_classes.setdefault(image_id, []).append(annotation_class_id)
+    elif image_ids:
         ann_counts = dict(
             db.query(Annotation.image_id, func.count(Annotation.id))
             .filter(Annotation.image_id.in_(image_ids))
@@ -300,7 +311,9 @@ def list_images(
     else:
         ann_counts = {}
 
-    items = [_image_out(img, ann_counts.get(img.id, 0)) for img in images]
+    items = [_image_out(img, ann_counts.get(img.id, 0),
+                        sorted(ann_classes.get(img.id, [])) if include_annotation_classes else None)
+             for img in images]
 
     return ImageListOut(total=total, page=page, page_size=page_size, items=items)
 
@@ -345,7 +358,7 @@ def update_image_status(
     db: Session = Depends(get_db),
 ):
     """更新图像标注状态"""
-    image = db.query(Image).filter(Image.id == image_id).first()
+    image = db.query(Image).filter(Image.id == image_id).with_for_update().first()
     if not image:
         raise HTTPException(status_code=404, detail="图像不存在")
 

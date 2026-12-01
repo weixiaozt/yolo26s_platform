@@ -26,61 +26,67 @@
           <span class="ctrl-value">px</span>
         </div>
         <el-divider direction="vertical" />
-        <el-button size="small" :disabled="!canUndo" @click="undo">撤销</el-button>
-        <el-button size="small" :disabled="!canRedo" @click="redo">重做</el-button>
+        <el-button size="small" :disabled="!canUndo || annotationEditsLocked" @click="undo">撤销</el-button>
+        <el-button size="small" :disabled="!canRedo || annotationEditsLocked" @click="redo">重做</el-button>
         <el-button size="small" @click="zoomFit">适应窗口</el-button>
         <el-button size="small" title="向左旋转90°（仅旋转视图，保存坐标自动换算回原图）" @click="rotateView(-90)"><el-icon><RefreshLeft /></el-icon></el-button>
         <el-button size="small" title="向右旋转90°（快捷键 R）" @click="rotateView(90)"><el-icon><RefreshRight /></el-icon></el-button>
-        <el-button size="small" type="danger" :disabled="annotations.length===0" @click="clearAll">清空</el-button>
+        <el-button size="small" type="danger" :disabled="annotations.length===0 || annotationEditsLocked" @click="clearAll">清空</el-button>
       </div>
       <div class="toolbar-status">
         <span class="save-indicator" :class="saveState">{{ saveStateText }}</span>
-        <el-button v-if="currentImage?.status!=='reviewed'" @click="markAsOk" size="small" type="success">标记OK</el-button>
-        <el-button v-else @click="unmarkOk" size="small" type="warning">取消OK</el-button>
+        <el-button v-if="currentImage?.status!=='reviewed'" :disabled="!currentImage || annotationEditsLocked" @click="markAsOk"
+          class="ok-action" type="success">标注为OK</el-button>
+        <el-button v-else :disabled="annotationEditsLocked" @click="unmarkOk" class="ok-action" type="warning">取消OK</el-button>
       </div>
     </div>
-    <div class="inference-toolbar" role="region" aria-label="推理标注功能区">
-        <span class="toolbar-section-label">推理模型</span>
-        <el-select
-          :model-value="inferModels.length ? inferModelIdx : undefined"
-          @update:model-value="inferModelIdx=$event"
-          size="small"
-          class="infer-model-select"
-          :disabled="inferModels.length===0"
-          :placeholder="inferModels.length ? '选择推理模型' : '暂无可用模型'"
-        >
-          <el-option v-for="(m,i) in inferModels" :key="i" :label="m.label" :value="i" />
-        </el-select>
-        <label class="infer-confidence">
-          置信度
-          <el-input-number v-model="inferConfidence" :min="0" :max="1" :step="0.05"
-            :precision="2" :controls="false" size="small" aria-label="推理置信度"
-            :disabled="inferLoading" style="width:70px" />
-        </label>
-        <el-button
-          size="small"
-          type="primary"
-          :loading="inferLoading"
-          :disabled="inferModels.length===0 || !currentImage"
-          @click="runInferCurrent"
-        >
-          推理标注
+    <div class="inference-toolbar" role="region" aria-label="推理功能区">
+      <template v-if="inferenceRunning">
+        <span class="preview-progress">{{ activeInferenceMode==='annotate'?'推理标注':'推理预览' }} {{ previewDone }}/{{ previewTotal }}</span>
+        <el-button size="small" :disabled="previewStopRequested" @click="previewStopRequested=true">
+          {{ previewStopRequested ? '正在停止' : '停止' }}
         </el-button>
+      </template>
+      <el-button size="small" :disabled="!inferModels.length || inferenceBusy" @click="previewDialogOpen=true">推理设置</el-button>
+      <el-button size="small" type="primary" :loading="quickRun"
+        :disabled="!currentImage || currentImage.status==='reviewed' || inferenceBusy"
+        title="当前图 · 最新 best.pt · 置信度 0.35 · IoU 0.5"
+        @click="runQuickInference">快速推理标注</el-button>
     </div>
     <div class="main-area">
       <div class="nav-panel">
         <div class="nav-header">
           <span>图像列表</span>
-          <el-select v-model="imageFilter" size="small" class="nav-filter" aria-label="图像标注状态筛选">
-            <el-option value="all" label="全部" />
-            <el-option value="ok" label="OK" />
-            <el-option value="labeled" label="有标注" />
-            <el-option value="unlabeled" label="未标注" />
-          </el-select>
+          <el-popover v-model:visible="filterOpen" trigger="click" placement="bottom-start" :width="300">
+            <div class="image-filter-content">
+              <span class="image-filter-label">标注状态</span>
+              <el-radio-group v-model="imageFilter" size="small" aria-label="图像标注状态筛选">
+                <el-radio-button label="all">全部</el-radio-button>
+                <el-radio-button label="unlabeled">未标注</el-radio-button>
+                <el-radio-button label="labeled">已标注</el-radio-button>
+                <el-radio-button label="ok">OK</el-radio-button>
+              </el-radio-group>
+              <span class="image-filter-label">标注类别</span>
+              <el-select v-model="imageClassFilter" size="small" :teleported="false" aria-label="图像标注类别筛选" class="image-filter-select">
+                <el-option :value="0" label="全部标注类别" />
+                <el-option v-for="cls in defectClasses" :key="cls.id" :value="cls.id" :label="cls.name" />
+              </el-select>
+              <span class="image-filter-label">推理类别</span>
+              <el-select v-model="predictionClassFilter" size="small" :teleported="false" aria-label="图像推理类别筛选" class="image-filter-select">
+                <el-option :value="0" label="全部推理类别" />
+                <el-option v-for="cls in defectClasses" :key="cls.id" :value="cls.id" :label="cls.name" />
+              </el-select>
+              <small>推理类别按本页已有的预览结果筛选。</small>
+              <el-button v-if="activeFilterCount" text size="small" @click="clearImageFilters">清除筛选</el-button>
+            </div>
+            <template #reference>
+              <el-button size="small">筛选<span v-if="activeFilterCount"> · {{ activeFilterCount }}</span></el-button>
+            </template>
+          </el-popover>
         </div>
         <div class="nav-list">
           <div v-if="!filteredImageList.length" class="nav-empty">
-            {{ imageFilter === 'all' ? '暂无图片' : '此筛选下无图片' }}
+            {{ !activeFilterCount ? '暂无图片' : '此筛选下无图片' }}
           </div>
           <div v-for="img in filteredImageList" :key="img.id" :class="['nav-item',{active:img.id===currentImageId},imgSC(img)]" @click="switchImage(img.id)">
             <img :src="getThumbUrl(img.id)" class="nav-thumb" loading="lazy" />
@@ -136,7 +142,7 @@
               </small>
             </span>
             <span class="ann-points">{{ ann.polygon.length }}点</span>
-            <el-button type="danger" text size="small" :aria-label="`删除标注 #${idx+1}`" @click.stop="delAnn(idx)"><el-icon><Delete /></el-icon></el-button>
+            <el-button type="danger" text size="small" :disabled="annotationEditsLocked" :aria-label="`删除标注 #${idx+1}`" @click.stop="delAnn(idx)"><el-icon><Delete /></el-icon></el-button>
           </div>
           </div>
         </div>
@@ -144,12 +150,14 @@
           <el-checkbox v-model="showClassNames" title="在图片上显示标注编号和类别名">显示信息</el-checkbox>
           <el-checkbox v-model="showConfidence">显示置信度</el-checkbox>
           <el-checkbox v-model="showAnnotationLayer">显示标注</el-checkbox>
+          <el-checkbox v-model="showPredictionPreview">显示推理</el-checkbox>
         </div>
       </div>
     </div>
     <div class="statusbar">
       <span v-if="currentImage">{{ currentImage.width }}×{{ currentImage.height }}</span>
       <span>标注:{{ annotations.length }}</span>
+      <span v-if="currentPreview">推理:{{ currentPreview.length }}</span>
       <span>缩放:{{ Math.round(zoomLevel*100) }}%</span>
       <span v-if="viewRot!==0" style="color:#E6A23C">视图旋转:{{ viewRot }}°</span>
       <span v-if="currentImageIdx>=0">{{ currentImageIdx+1 }}/{{ filteredImageList.length }}</span>
@@ -163,13 +171,57 @@
         </el-radio-group>
       </div>
     </div>
+    <el-dialog v-model="previewDialogOpen" title="推理设置" width="520px" append-to-body>
+      <el-form label-width="88px">
+        <el-form-item label="用途">
+          <el-radio-group v-model="inferenceMode" aria-label="推理用途">
+            <el-radio-button label="preview">仅预览</el-radio-button>
+            <el-radio-button label="annotate">写入标注</el-radio-button>
+          </el-radio-group>
+          <small class="inference-mode-help">
+            {{ inferenceMode==='preview'
+              ? '只在画布显示推理结果，不写入标注。可用右下角开关隐藏。'
+              : '检出的结果会追加到已有标注，跳过已标注为 OK 的图片。' }}
+          </small>
+        </el-form-item>
+        <el-form-item label="模型">
+          <el-select v-model="inferModelIdx" :teleported="false" aria-label="推理模型" class="inference-model-field">
+            <el-option v-for="(model,index) in inferModels" :key="model.model_path" :value="index" :label="model.label" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="置信度">
+          <el-input-number v-model="previewConfig.conf" :min="0" :max="1" :step="0.05" :precision="2" aria-label="预览置信度" />
+        </el-form-item>
+        <el-form-item label="IoU">
+          <el-input-number v-model="previewConfig.iou" :min="0" :max="1" :step="0.05" :precision="2" aria-label="预览 IoU" />
+        </el-form-item>
+        <el-form-item label="Resize">
+          <el-input-number v-model="previewConfig.resize_size" :min="0" :max="8192" :precision="0" :step="256" aria-label="预览 Resize" />
+          <small class="preview-form-help">0 按原图尺寸，其他值为目标长边</small>
+        </el-form-item>
+        <el-form-item label="范围">
+          <el-radio-group v-model="previewScope" aria-label="推理范围">
+            <el-radio label="current">当前一张图</el-radio>
+            <el-radio label="all">全部</el-radio>
+            <el-radio label="labeled">已标注</el-radio>
+            <el-radio label="unlabeled">未标注</el-radio>
+          </el-radio-group>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="previewDialogOpen=false">取消</el-button>
+        <el-button type="primary" :disabled="!selectedInferModel || inferenceBusy" @click="runConfiguredInference">
+          {{ inferenceMode==='preview' ? '开始预览' : '开始标注' }}
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 // @ts-nocheck — fabric 画布文件动态类型多（fabric 无 .d.ts），跳过严格类型检查，不影响运行
-import { ref, onMounted, onBeforeUnmount, computed, nextTick, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, shallowReactive, onMounted, onBeforeUnmount, computed, nextTick, watch } from 'vue'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { fabric } from 'fabric'
 import { projectApi, type DefectClass } from '../api/project'
@@ -184,8 +236,14 @@ const rootRef = ref<HTMLElement>()
 const currentImageId = ref(parseInt(props.imageId))
 const currentImage = ref<ImageInfo|null>(null)
 const imageList = ref<ImageInfo[]>([])
+const filterOpen = ref(false)
 const imageFilter = ref<ImageListFilter>('all')
-const filteredImageList = computed(()=>imageFilter.value==='all'?imageList.value:imageList.value.filter(matchesImageFilter))
+const imageClassFilter = ref(0)
+const predictionClassFilter = ref(0)
+const activeFilterCount = computed(()=>Number(imageFilter.value!=='all')+Number(Boolean(imageClassFilter.value))+Number(Boolean(predictionClassFilter.value)))
+const loadedAnnotationsId = ref<number|null>(null)
+let annotationLoadSeq = 0
+const filteredImageList = computed(()=>activeFilterCount.value?imageList.value.filter(matchesImageFilter):imageList.value)
 const defectClasses = ref<DefectClass[]>([])
 const annotations = ref<AnnotationData[]>([])
 const projectTaskType = ref<'seg'|'det'|'cls'|'obb'>('seg')
@@ -200,8 +258,27 @@ const { showAnnotations: showAnnotationLayer, showClassNames, showConfidence, in
 const imageChannel = ref<'O'|'R'|'G'|'B'>('O')
 const inferModels = ref<InferenceModelInfo[]>([])
 const inferModelIdx = ref(0)
-const inferLoading = ref(false)
 const selectedInferModel = computed(() => inferModels.value[inferModelIdx.value] || null)
+const previewDialogOpen = ref(false)
+type InferenceMode = 'preview'|'annotate'
+type InferenceOptions = {conf:number;iou:number;resize_size:number}
+const inferenceMode = ref<InferenceMode>('preview')
+const previewScope = ref<'current'|'all'|'labeled'|'unlabeled'>('current')
+const previewConfig = reactive({conf:0.15, iou:0.5, resize_size:0})
+const inferenceRunning = ref(false)
+const quickRun = ref(false)
+const inferenceBusy = computed(()=>inferenceRunning.value)
+const activeInferenceMode = ref<InferenceMode>('preview')
+const markingOk = ref(false)
+const annotationEditsLocked = computed(()=>markingOk.value||(inferenceRunning.value&&activeInferenceMode.value==='annotate'))
+const previewStopRequested = ref(false)
+const previewDone = ref(0)
+const previewTotal = ref(0)
+const showPredictionPreview = ref(true)
+const previewByImage = shallowReactive(new Map<number, AnnotationData[]>())
+const currentPreview = computed(()=>previewByImage.get(currentImageId.value))
+let previewController:AbortController|null = null
+watch(inferenceMode,mode=>{previewConfig.conf=mode==='preview'?0.15:inferConfidence.value})
 watch(showAnnotationLayer,(visible)=>{
   if(suppressViewControlWatch)return
   if(!visible){
@@ -272,6 +349,9 @@ let boxEraserStart:{x:number;y:number}|null=null
 let editHandles:fabric.Object[]=[]
 let clipboard:AnnotationData|null=null   // 始终存原图坐标系（不随视图旋转失效）
 let autoSaveTimer:any=null
+let saveInFlight:Promise<boolean>|null=null
+let editRevision=0
+let switchingImage=false
 type CanvasGesture = {
   kind:'pan'|'marquee'|'move'|'vertex'|'rotate'
   start:Point; end:Point; clientStart:Point; viewport:number[]
@@ -303,6 +383,7 @@ function rotPoint(p:Point,rot:number):Point{
 }
 const origToDisp=(p:Point)=>rotPoint(p,viewRot.value)
 const dispToOrig=(p:Point)=>rotPoint(p,(360-viewRot.value)%360)
+watch([currentImageId,currentPreview,showPredictionPreview,viewRot,zoomLevel],renderPredictionPreview,{flush:'post'})
 function transformAnns(anns:AnnotationData[],fn:(p:Point)=>Point):AnnotationData[]{
   return anns.map(a=>({...a,polygon:a.polygon.map(fn)}))
 }
@@ -560,10 +641,15 @@ onMounted(async()=>{
   window.addEventListener('blur',onWindowBlur)
   rootRef.value?.focus()
 })
-onBeforeUnmount(async ()=>{
+onBeforeRouteLeave(async()=>{
+  if(markingOk.value||switchingImage)return false
   finishCanvasGesture()
-  // 组件卸载前 flush 未保存改动
-  if(dirty.value){try{await handleSave({silent:true,immediate:true})}catch{}}
+  return confirmSaveBeforeLeaving()
+})
+
+onBeforeUnmount(()=>{
+  previewController?.abort()
+  finishCanvasGesture()
   if(autoSaveTimer)clearTimeout(autoSaveTimer)
   if(resizeDebounce)clearTimeout(resizeDebounce)
   window.removeEventListener('keydown',onKD);window.removeEventListener('keyup',onKU)
@@ -578,12 +664,15 @@ function onBeforeUnload(e:BeforeUnloadEvent){
   if(dirty.value){
     e.preventDefault()
     e.returnValue=''
-    // 同步发起保存（async 不会等，但浏览器 beacon 可以）
+    // 不和还没完成的保存并发，以免旧快照最后落库覆盖新标注。
+    if(saveInFlight||markingOk.value)return
     try{
-      const url=`/api/images/${currentImageId.value}/annotations`
-      // beacon 同样要换算回原图坐标系
-      const blob=new Blob([JSON.stringify({annotations:transformAnns(annotations.value,dispToOrig)})],{type:'application/json'})
-      navigator.sendBeacon&&navigator.sendBeacon(url,blob)
+      const token=localStorage.getItem('token')
+      if(!token)return
+      void fetch(`/api/images/${currentImageId.value}/annotations`,{
+        method:'POST',keepalive:true,headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`},
+        body:JSON.stringify({annotations:annotationsForSave()}),
+      }).catch(()=>{})
     }catch{}
   }
 }
@@ -597,10 +686,10 @@ async function loadProject(){
 async function loadImageList(){
   const projectId=parseInt(props.projectId)
   const pageSize=1000
-  const{data:first}=await imageApi.list(projectId,{page:1,page_size:pageSize})
+  const{data:first}=await imageApi.list(projectId,{page:1,page_size:pageSize,include_annotation_classes:true})
   const images=[...first.items]
   for(let page=2;images.length<first.total;page++){
-    const{data}=await imageApi.list(projectId,{page,page_size:pageSize})
+    const{data}=await imageApi.list(projectId,{page,page_size:pageSize,include_annotation_classes:true})
     if(!data.items.length)break
     images.push(...data.items)
   }
@@ -617,80 +706,127 @@ async function loadInferModels(){
   }
 }
 
-async function runInferCurrent(){
-  if(inferLoading.value)return
-  if(!currentImage.value)return
-  if(!Number.isFinite(inferConfidence.value)||inferConfidence.value<0||inferConfidence.value>1){
-    ElMessage.warning('请输入 0～1 之间的推理置信度')
+function imagesForInference(scope:typeof previewScope.value){
+  if(scope==='current')return currentImage.value?[currentImage.value]:[]
+  const images=imageList.value.filter(image=>{
+    const labeled=image.status==='reviewed'||imageAnnotationCount(image)>0
+    return scope==='all'||(scope==='labeled'?labeled:!labeled)
+  })
+  const currentIndex=images.findIndex(image=>image.id===currentImageId.value)
+  if(currentIndex>0)images.unshift(images.splice(currentIndex,1)[0])
+  return images
+}
+
+async function runConfiguredInference(){
+  const model=selectedInferModel.value
+  if(!model||inferenceBusy.value)return
+  const config={...previewConfig}
+  if(![config.conf,config.iou].every(v=>Number.isFinite(v)&&v>=0&&v<=1)||
+     !Number.isInteger(config.resize_size)||config.resize_size<0||config.resize_size>8192){
+    ElMessage.warning('请检查置信度、IoU 和 Resize')
     return
   }
-  if(!selectedInferModel.value){
-    ElMessage.warning('当前项目没有可用的 best.pt 模型')
-    return
+  const mode=inferenceMode.value
+  const scope=previewScope.value
+  const images=imagesForInference(scope).filter(image=>mode==='preview'||image.status!=='reviewed')
+  if(!images.length){ElMessage.warning(mode==='preview'?'这个范围没有可推理的图片':'这个范围没有可写入标注的图片');return}
+  if(mode==='annotate'&&scope!=='current'){
+    try{
+      await ElMessageBox.confirm(
+        '将对 '+images.length+' 张图片运行推理，把检出的结果追加到已有标注。停止后，已经写入的结果会保留。',
+        '确认批量写入标注',{type:'warning',confirmButtonText:'开始标注',cancelButtonText:'返回设置'},
+      )
+    }catch{return}
   }
-  inferLoading.value=true
-  const requestImageId=currentImageId.value
+  previewDialogOpen.value=false
+  await executeInference(images,mode,config,model)
+}
+
+async function runQuickInference(){
+  const image=currentImage.value
+  if(!image||image.status==='reviewed'||inferenceBusy.value)return
+  quickRun.value=true
   try{
-    const m=selectedInferModel.value
-    const{data}=await annotationApi.inferCurrent({
-      image_id:currentImageId.value,
-      project_id:parseInt(props.projectId),
-      task_id:m.task_id,
-      model_path:m.model_path,
-      conf:inferConfidence.value,
-    })
-    if(requestImageId!==currentImageId.value){
-      ElMessage.info('已切换图片，未写入上一张图片的推理结果')
-      return
-    }
-    if(!data.annotations.length){
-      ElMessage.info(data.skipped?`没有可用结果，跳过 ${data.skipped} 个未匹配类别`:'未检出缺陷')
-      return
-    }
-    const inferred=data.annotations.map(a=>({
-      class_id:a.class_id,
-      polygon:sanitizePolygon(a.polygon).map(origToDisp),
-      bbox:a.bbox,
-      area:a.area,
-      confidence:a.confidence,
-    }))
-    if(!(await ensureCanAddDefect()))return
+    // 不指定任务，API 取该项目最近可用且可读取的 best.pt。
+    await executeInference([image],'annotate',{conf:.35,iou:.5,resize_size:0})
+  }finally{quickRun.value=false}
+}
 
-    let mode:'replace'|'append'=annotations.value.length>0?'append':'replace'
-    if(annotations.value.length>0){
-      try{
-        await ElMessageBox.confirm(
-          `推理得到 ${inferred.length} 个标注。请选择写入方式。`,
-          '推理标注',
-          {
-            confirmButtonText:'替换当前标注',
-            cancelButtonText:'追加到当前标注',
-            distinguishCancelAndClose:true,
-            type:'warning',
-          },
-        )
-        mode='replace'
-      }catch(action:any){
-        if(action==='cancel')mode='append'
-        else return
-      }
-    }
-
-    if(requestImageId!==currentImageId.value)return
-    pushUndo()
-    annotations.value=mode==='replace'?inferred:[...annotations.value,...inferred]
-    setLocalImageStatus('labeled',annotations.value.length)
-    dirty.value=true
-    clearSelection()
-    removeVertexHandles()
-    renderAnnotations()
-    scheduleAutoSave()
-    ElMessage.success(`已生成 ${inferred.length} 个推理标注${data.skipped?`，跳过 ${data.skipped} 个`:''}`)
-  }catch(e:any){
-    ElMessage.error(e?.response?.data?.detail||'推理标注失败')
-  }finally{
-    inferLoading.value=false
+async function executeInference(images:ImageInfo[],mode:InferenceMode,config:InferenceOptions,model?:InferenceModelInfo){
+  if(inferenceRunning.value)return
+  if(mode==='annotate'&&(isDrawing.value||isBrushing||isErasing||circleStart||rectStart||boxEraserStart)){
+    ElMessage.warning('请先完成或取消正在绘制的标注')
+    return
   }
+  activeInferenceMode.value=mode
+  inferenceRunning.value=true
+  previewStopRequested.value=false
+  previewTotal.value=images.length
+  previewDone.value=0
+  const controller=new AbortController()
+  previewController=controller
+  const modelOptions=model?{task_id:model.task_id,model_path:model.model_path}:{}
+  let failed=0,appended=0,lastError=''
+  try{
+    if(mode==='annotate'){
+      finishCanvasGesture()
+      if(saving.value){ElMessage.warning('标注正在保存，请稍后再试');return}
+      if(dirty.value)await handleSave({silent:true,immediate:true})
+      if(dirty.value){ElMessage.error('当前标注保存失败，未开始推理标注');return}
+    }else{
+      previewByImage.clear()
+      showPredictionPreview.value=true
+    }
+    for(const image of images){
+      if(previewStopRequested.value||controller.signal.aborted)break
+      try{
+        const {data}=await annotationApi.inferCurrent({
+          project_id:parseInt(props.projectId),image_id:image.id,...modelOptions,...config,
+        },controller.signal)
+        if(data.image_id!==image.id)throw new Error('推理图片不匹配')
+        if(controller.signal.aborted)break
+        if(mode==='annotate'&&previewStopRequested.value)break
+        if(mode==='preview')previewByImage.set(image.id,data.annotations)
+        else if(data.annotations.length){
+          const predictions=data.annotations.map(a=>({...a,polygon:sanitizePolygon(a.polygon)})).filter(a=>a.polygon.length>=3)
+          if(predictions.length){
+            const {data:saved}=await annotationApi.appendInference(image.id,predictions,controller.signal)
+            appended+=saved.appended
+            applySavedInference(image,saved)
+          }
+        }
+      }catch(error){
+        if(controller.signal.aborted)break
+        failed++
+        lastError=error?.response?.data?.detail||error?.message||''
+      }
+      previewDone.value++
+    }
+    if(controller.signal.aborted)return
+    const result=mode==='annotate'?'，已新增 '+appended+' 个标注':''
+    if(previewStopRequested.value)ElMessage.info('已停止推理（'+previewDone.value+'/'+previewTotal.value+'）'+result)
+    else if(failed)ElMessage.warning('推理完成，'+failed+' 张失败'+result+(images.length===1&&lastError?'：'+lastError:''))
+    else ElMessage.success('推理完成 '+previewDone.value+' 张'+result)
+  }finally{
+    inferenceRunning.value=false
+    previewController=null
+  }
+}
+
+function applySavedInference(image:ImageInfo,saved:{status:ImageInfo['status'];appended:number;annotations:AnnotationData[]}){
+  const previousStatus=image.status
+  image.status=saved.status
+  image.annotation_count=saved.annotations.length
+  image.annotation_class_ids=[...new Set(saved.annotations.map(a=>a.class_id))]
+  if(currentImageId.value!==image.id||(!saved.appended&&previousStatus===saved.status))return
+  // 作废这张图尚未返回的旧 GET，避免把刚追加的标注覆盖。
+  annotationLoadSeq++
+  if(loadedAnnotationsId.value===image.id)pushUndo()
+  else{undoStack.value=[];redoStack.value=[]}
+  annotations.value=displayAnnotations(saved.annotations)
+  loadedAnnotationsId.value=image.id
+  clearSelection()
+  renderAnnotations()
 }
 
 function initCanvas(){
@@ -709,7 +845,7 @@ function initCanvas(){
 
   canvas.on('mouse:down',(opt)=>{
     rootRef.value?.focus({preventScroll:true})
-    if(opt.e.ctrlKey||opt.e.button===2||opt.e.button===1){
+    if(opt.e.ctrlKey||opt.e.button===2||opt.e.button===1||annotationEditsLocked.value){
       beginCanvasGesture(opt,true);return
     }
     if(opt.e.button!==0)return
@@ -923,6 +1059,8 @@ function onToolChange(){
 async function loadImageAndAnnotations(){
   if(!canvas)return
   cancelDrawing()
+  const requestSeq=++annotationLoadSeq
+  loadedAnnotationsId.value=null
   currentImage.value=imageList.value.find(i=>i.id===currentImageId.value)||null
   viewRot.value=rotMap.get(currentImageId.value)??0
   suppressViewControlWatch=true
@@ -936,22 +1074,77 @@ async function loadImageAndAnnotations(){
   loadCanvasBackground(reqImageId,true)
   try{
     const{data}=await annotationApi.get(reqImageId)
-    if(reqImageId!==currentImageId.value)return  // 切图了，本次响应作废
-    annotations.value=data.map(a=>({
-      class_id:a.class_id,
-      confidence:a.confidence,
-      // 加载时也 clamp，避免历史 VOC 导入的越界数据被原样回写造成 422；
-      // 再从原图坐标系换算到当前显示坐标系（viewRot=0 时为恒等）
-      polygon:sanitizePolygon((a.polygon as any[]).map(p => Array.isArray(p) ? {x:p[0],y:p[1]} : {x:p.x,y:p.y})).map(origToDisp)
-    })).filter(a=>a.polygon.length>=3)
+    if(reqImageId!==currentImageId.value||requestSeq!==annotationLoadSeq)return  // 切图了，本次响应作废
+    annotations.value=displayAnnotations(data)
+    loadedAnnotationsId.value=reqImageId
+    if(currentImage.value){
+      currentImage.value.annotation_class_ids=[...new Set(annotations.value.map(a=>a.class_id))]
+    }
     await nextTick()
-    if(reqImageId!==currentImageId.value)return  // nextTick 后还得再确认一次
+    if(reqImageId!==currentImageId.value||requestSeq!==annotationLoadSeq)return  // nextTick 后还得再确认一次
     renderAnnotations()
   }catch{
-    if(reqImageId===currentImageId.value) annotations.value=[]
+    if(reqImageId===currentImageId.value&&requestSeq===annotationLoadSeq)annotations.value=[]
   }
-  if(reqImageId!==currentImageId.value)return
+  if(reqImageId!==currentImageId.value||requestSeq!==annotationLoadSeq)return
   dirty.value=false;undoStack.value=[];redoStack.value=[];clearSelection()
+}
+
+function displayAnnotations(data:AnnotationData[]){
+  return data.map(a=>({
+    class_id:a.class_id,
+    confidence:a.confidence,
+    polygon:sanitizePolygon(a.polygon.map(p=>Array.isArray(p)?{x:p[0],y:p[1]}:p)).map(origToDisp),
+  })).filter(a=>a.polygon.length>=3)
+}
+
+function annotationMaskStyle(color:string){
+  return {fill:color+'55',stroke:color,strokeWidth:0.375}
+}
+
+function renderPredictionPreview(){
+  if(!canvas)return
+  const layer=canvas.getObjects().filter(o=>(o as any)._predictionPreview)
+  if(layer.length)canvas.remove(...layer)
+  if(!currentImage.value||!showPredictionPreview.value||!currentPreview.value?.length){
+    canvas.requestRenderAll()
+    return
+  }
+  const W=dispW(),H=dispH(),zoom=canvas.getZoom()
+  const masks:fabric.Object[]=[],boxes:fabric.Object[]=[],tags:fabric.Object[]=[]
+  for(const prediction of currentPreview.value){
+    const points=sanitizePolygon(prediction.polygon).map(origToDisp).map(p=>({x:p.x*W,y:p.y*H}))
+    if(points.length<3)continue
+    const color=clsColor(prediction.class_id)
+    masks.push(new fabric.Polygon(points,{
+      ...annotationMaskStyle(color),selectable:false,evented:false,objectCaching:false,
+    }))
+    const xs=points.map(p=>p.x),ys=points.map(p=>p.y)
+    const minX=Math.min(...xs),minY=Math.min(...ys)
+    const boxStyle={fill:'transparent',stroke:color,strokeWidth:1/zoom,
+      selectable:false,evented:false,objectCaching:false}
+    if(projectTaskType.value==='obb'&&points.length===4){
+      boxes.push(new fabric.Polygon(points,boxStyle))
+    }else{
+      boxes.push(new fabric.Rect({...boxStyle,left:minX,top:minY,
+        width:Math.max(...xs)-minX,height:Math.max(...ys)-minY}))
+    }
+    const name=prediction.class_name||clsName(prediction.class_id)
+    const confidence=prediction.confidence==null?'':` ${formatConfidence(prediction.confidence)}`
+    const tag=new fabric.Text(`推理:${name}${confidence}`,{
+      left:0,top:0,fontFamily:'Microsoft YaHei, sans-serif',fontSize:13/zoom,
+      originX:'left',originY:'top',fill:color,backgroundColor:labelBackground(color),
+      selectable:false,evented:false,objectCaching:false,
+    })
+    tag.set({left:Math.max(0,Math.min(W-(tag.width||0),minX)),top:Math.max(0,minY-(tag.height||0))})
+    tags.push(tag)
+  }
+  let index=canvas.getObjects().findIndex(o=>(o as any)._bg)+1
+  for(const object of [...masks,...boxes,...tags]){
+    ;(object as any)._predictionPreview=true
+    canvas.insertAt(object,index++,false)
+  }
+  canvas.requestRenderAll()
 }
 
 function renderAnnotations(){
@@ -969,7 +1162,7 @@ function renderAnnotations(){
     const c=clsColor(ann.class_id)
     const pts=ann.polygon.map(p=>({x:p.x*W,y:p.y*H}))
     const poly=new fabric.Polygon(pts,{
-      fill:c+'55',stroke:c,strokeWidth:0.375,
+      ...annotationMaskStyle(c),
       selectable:false,
       hasControls:false,hasBorders:false,
       lockRotation:true,lockScalingX:true,lockScalingY:true,
@@ -1085,6 +1278,7 @@ function setLocalImageStatus(status:ImageInfo['status'], annotationCount=annotat
   if(il){
     il.status=status
     il.annotation_count=annotationCount
+    if(status==='reviewed')il.annotation_class_ids=[]
   }
 }
 
@@ -1106,7 +1300,9 @@ async function ensureCanAddDefect(){
 }
 
 async function markAsOk(){
-  if(!currentImage.value)return
+  if(!currentImage.value||annotationEditsLocked.value)return
+  finishCanvasGesture()
+  const imageId=currentImageId.value
   if(annotations.value.length>0){
     try{
       await ElMessageBox.confirm(
@@ -1116,12 +1312,23 @@ async function markAsOk(){
       )
     }catch{return}
   }
-  // 清空标注并保存到数据库（OK=无缺陷的负样本）
-  pushUndo(); annotations.value=[]; dirty.value=false;clearSelection()
-  await annotationApi.save(currentImageId.value,[])
-  await imageApi.updateStatus(currentImageId.value,'reviewed')
-  setLocalImageStatus('reviewed',0)
-  renderAnnotations(); ElMessage.success('已标记为OK（负样本）')
+  if(currentImageId.value!==imageId||annotationEditsLocked.value)return
+  markingOk.value=true
+  try{
+    if(saveInFlight)await saveInFlight
+    clearAutoSaveTimer()
+    // 状态更新在后端同一次事务内删除旧标注。
+    await imageApi.updateStatus(imageId,'reviewed')
+    pushUndo();annotations.value=[];dirty.value=false;clearSelection()
+    saveState.value='idle'
+    setLocalImageStatus('reviewed',0)
+    renderAnnotations();ElMessage.success('已标记为OK（负样本）')
+  }catch(e:any){
+    ElMessage.error('标注为 OK 失败：'+(e?.response?.data?.detail||e?.message||''))
+  }finally{
+    markingOk.value=false
+    if(dirty.value)queueAutoSave()
+  }
 }
 async function unmarkOk(){
   if(!currentImage.value)return
@@ -1283,6 +1490,18 @@ function formatConfidence(conf:number){return `${(conf*100).toFixed(1)}%`}
 
 // 在上一版 6px 基础上再缩小三分之二，适应窗口时为 2px，随后同比缩放。
 let annotationLabelReferenceZoom=1
+function labelBackground(color:string){
+  if(!/^#[0-9a-f]{6}$/i.test(color))return '#000'
+  const r=parseInt(color.slice(1,3),16),g=parseInt(color.slice(3,5),16),b=parseInt(color.slice(5,7),16)
+  const linear=(channel:number)=>{
+    const v=channel/255
+    return v<=.04045?v/12.92:((v+.055)/1.055)**2.4
+  }
+  // Choose a contrasting backdrop without changing the actual project category color.
+  const luminance=.2126*linear(r)+.7152*linear(g)+.0722*linear(b)
+  return luminance<.179?'#fff':'#000'
+}
+
 function drawAnnotationLabels(){
   if(!canvas||!showAnnotationLayer.value||(!showClassNames.value&&!showConfidence.value))return
   const ctx=canvas.getContext()
@@ -1301,20 +1520,20 @@ function drawAnnotationLabels(){
     const ann=annotations.value[idx]
     if(!ann)continue
     const parts=[]
-    if(showClassNames.value)parts.push(`#${idx+1} ${clsName(ann.class_id)}`)
+    if(showClassNames.value)parts.push(`#${idx+1} 标注:${clsName(ann.class_id)}`)
     if(showConfidence.value&&ann.confidence!=null)parts.push(formatConfidence(ann.confidence))
     if(!parts.length)continue
     const bounds=object.getBoundingRect(false,true)
     if(bounds.left+bounds.width<0||bounds.top+bounds.height<0||bounds.left>canvas.width!||bounds.top>canvas.height!)continue
-    const label=parts.join(' · ')
+    const label=(showClassNames.value?'':'标注:')+parts.join(' · ')
     const width=ctx.measureText(label).width+12*scale
     const left=Math.max(0,Math.min(bounds.left,canvas.width!-width))
     const top=Math.max(0,Math.min(bounds.top-labelHeight-2*scale,canvas.height!-labelHeight))
-    ctx.fillStyle=selectedAnnIndices.value.has(idx)?'rgba(15,65,110,.95)':'rgba(20,20,20,.82)'
+    const color=clsColor(ann.class_id)
+    ctx.fillStyle=labelBackground(color)
     ctx.fillRect(left,top,width,labelHeight)
-    ctx.fillStyle=clsColor(ann.class_id)
-    ctx.fillRect(left,top,3*scale,labelHeight)
-    ctx.fillStyle='#fff'
+    ctx.fillStyle=color
+    ctx.fillRect(left,top,(selectedAnnIndices.value.has(idx)?5:3)*scale,labelHeight)
     ctx.fillText(label,left+7*scale,top+labelHeight/2)
   }
   ctx.restore()
@@ -1419,69 +1638,127 @@ function redo(){finishCanvasGesture();if(!canRedo.value)return;undoStack.value.p
  * 频繁拖动顶点不会每次都触发请求，最后一次操作 600ms 后才发。
  */
 function scheduleAutoSave(){
-  if(!dirty.value) return
-  saveState.value='pending'
-  if(autoSaveTimer) clearTimeout(autoSaveTimer)
-  autoSaveTimer=setTimeout(()=>{handleSave({silent:true})},600)
+  if(!dirty.value)return
+  editRevision++
+  queueAutoSave()
 }
 
-async function handleSave(opt:{silent?:boolean;immediate?:boolean}={}){
-  if(canvasGesture?.snapshot){scheduleAutoSave();return}
+function clearAutoSaveTimer(){
   if(autoSaveTimer){clearTimeout(autoSaveTimer);autoSaveTimer=null}
-  if(saving.value) return // 上一次保存还在进行
-  if(!dirty.value && !opt.immediate) return
-  const imgId=currentImageId.value
-  saving.value=true; saveState.value='saving'
-  // 提交前：显示坐标系 → 原图坐标系（viewRot=0 时为恒等），
-  // 再做兜底 sanitize：兼容历史 VOC 导入数据中的越界顶点
-  // (后端 PointSchema 强制 [0,1]，越界值会 422)
-  const safeAnns=annotations.value.map(a=>({
+}
+
+function queueAutoSave(){
+  if(!dirty.value||markingOk.value)return
+  saveState.value='pending'
+  clearAutoSaveTimer()
+  autoSaveTimer=setTimeout(()=>{
+    autoSaveTimer=null
+    void handleSave({silent:true})
+  },600)
+}
+
+function annotationsForSave(){
+  return annotations.value.map(a=>({
     ...a,
     polygon:sanitizePolygon(a.polygon.map(dispToOrig)),
   })).filter(a=>a.polygon.length>=3)
-  try{
-    await annotationApi.save(imgId,safeAnns)
-    // 仅当当前图未切换时才更新状态（防止用户切图后异步回写覆盖新图状态）
-    if(imgId===currentImageId.value){
-      dirty.value=false
-      saveState.value='saved'
-      // 2s 后清掉"已保存"提示
-      setTimeout(()=>{if(saveState.value==='saved')saveState.value='idle'},2000)
-    }
-    const il=imageList.value.find(i=>i.id===imgId)
-    if(il){
-      const cur=currentImage.value
-      il.status=safeAnns.length>0?'labeled':'unlabeled'
-      if(cur?.id===imgId){
-        cur.status=il.status
+}
+
+async function handleSave(opt:{silent?:boolean;immediate?:boolean}={}):Promise<boolean>{
+  if(markingOk.value)return false
+  if(canvasGesture?.snapshot){queueAutoSave();return false}
+  if(saveInFlight){
+    const saved=await saveInFlight
+    if(saved&&opt.immediate&&dirty.value)return handleSave(opt)
+    return saved&&!dirty.value
+  }
+  if(!dirty.value)return true
+  clearAutoSaveTimer()
+  const imgId=currentImageId.value
+  const revision=editRevision
+  const payload=annotationsForSave()
+  saving.value=true
+  saveState.value='saving'
+  const request=(async()=>{
+    try{
+      await annotationApi.save(imgId,payload)
+      const image=imageList.value.find(i=>i.id===imgId)
+      if(image){
+        image.annotation_count=payload.length
+        image.annotation_class_ids=[...new Set(payload.map(a=>a.class_id))]
+        if(imgId!==currentImageId.value||revision===editRevision)image.status=payload.length?'labeled':'unlabeled'
       }
-      il.annotation_count=safeAnns.length
+      if(imgId===currentImageId.value){
+        if(revision===editRevision){
+          dirty.value=false
+          saveState.value='saved'
+          setTimeout(()=>{if(saveState.value==='saved')saveState.value='idle'},2000)
+          if(!opt.silent)ElMessage.success('保存成功')
+        }else{
+          queueAutoSave()
+        }
+      }
+      return true
+    }catch(e:any){
+      saveState.value='error'
+      if(!opt.silent)ElMessage.error('保存失败：'+(e?.response?.data?.detail||e?.message||''))
+      return false
     }
-    if(!opt.silent) ElMessage.success('保存成功')
-  }catch(e:any){
-    saveState.value='error'
-    if(!opt.silent) ElMessage.error('保存失败：'+(e?.response?.data?.detail||e?.message||''))
-  }finally{saving.value=false}
+  })()
+  saveInFlight=request
+  let saved:boolean
+  try{saved=await request}
+  finally{saveInFlight=null;saving.value=false}
+  if(saved&&opt.immediate&&dirty.value)return handleSave(opt)
+  return saved&&!dirty.value
+}
+
+async function confirmSaveBeforeLeaving(){
+  if(await handleSave({silent:true,immediate:true}))return true
+  try{
+    await ElMessageBox.confirm('标注保存失败，仍要离开当前图片吗？','提示',{
+      confirmButtonText:'丢弃并离开',cancelButtonText:'留下',type:'warning',
+    })
+    dirty.value=false
+    clearAutoSaveTimer()
+    return true
+  }catch{return false}
 }
 
 async function switchImage(id:number){
-  finishCanvasGesture()
-  // 切图前 flush 自动保存（避免丢失最近改动）
-  if(dirty.value){
-    try{await handleSave({silent:true,immediate:true})}
-    catch{
-      try{await ElMessageBox.confirm('保存失败，仍要切换吗？','提示',{confirmButtonText:'丢弃切换',cancelButtonText:'留下',type:'warning'})}
-      catch{return}
-    }
-  }
-  removeVertexHandles();clearSelection()
-  currentImageId.value=id;await loadImageAndAnnotations()
+  if(id===currentImageId.value||switchingImage||markingOk.value)return
+  switchingImage=true
+  try{
+    finishCanvasGesture()
+    if(!(await confirmSaveBeforeLeaving()))return
+    removeVertexHandles();clearSelection()
+    currentImageId.value=id
+    await loadImageAndAnnotations()
+  }finally{switchingImage=false}
 }
+
+function imageAnnotationCount(image:ImageInfo){
+  return loadedAnnotationsId.value===image.id?annotations.value.length:image.annotation_count
+}
+
 function matchesImageFilter(image:ImageInfo){
+  if(predictionClassFilter.value&&!previewByImage.get(image.id)?.some(a=>a.class_id===predictionClassFilter.value))return false
+  if(imageClassFilter.value){
+    const classes=loadedAnnotationsId.value===image.id
+      ?annotations.value.map(ann=>ann.class_id):image.annotation_class_ids
+    if(!classes?.includes(imageClassFilter.value))return false
+  }
   if(imageFilter.value==='all')return true
   if(imageFilter.value==='ok')return image.status==='reviewed'
   if(image.status==='reviewed')return false
-  return imageFilter.value==='labeled'?image.annotation_count>0:image.annotation_count===0
+  const count=imageAnnotationCount(image)
+  return imageFilter.value==='labeled'?count>0:count===0
+}
+
+function clearImageFilters(){
+  imageFilter.value='all'
+  imageClassFilter.value=0
+  predictionClassFilter.value=0
 }
 
 function findNeighborImage(step:1|-1){
@@ -1507,7 +1784,9 @@ function zoomFit(){
   canvas.requestRenderAll();zoomLevel.value=z
 }
 function onKD(e:KeyboardEvent){
+  if(previewDialogOpen.value||filterOpen.value)return
   if((e.target as HTMLElement)?.closest('input:not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"],[role="spinbutton"]'))return
+  if(annotationEditsLocked.value&&e.ctrlKey&&['z','y','s','v'].includes(e.key.toLowerCase())){e.preventDefault();return}
   if(e.key==='Control')ctrlDown.value=true
   else if(e.code==='Space'){e.preventDefault();spaceDown.value=true}
   else if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==='v'||e.key==='V')){
@@ -1552,9 +1831,6 @@ function imgSC(img:ImageInfo){return{'sc-u':img.status==='unlabeled','sc-l':img.
 .inference-toolbar{display:flex;align-items:center;gap:10px;padding:6px 12px;background:#252525;border-bottom:1px solid #444;min-height:44px;box-sizing:border-box;flex-shrink:0;overflow-x:auto;white-space:nowrap}
 .inference-toolbar>*{flex-shrink:0}
 .inference-toolbar>:first-child{margin-left:auto}
-.toolbar-section-label{font-size:12px;color:#aaa}
-.infer-model-select{width:220px}
-.infer-confidence{display:flex;align-items:center;gap:6px;font-size:12px;white-space:nowrap}
 .filename{font-weight:500;font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .brush-size-ctrl{display:flex;align-items:center;gap:6px}
 .ctrl-label{font-size:12px;color:#aaa}.ctrl-value{font-size:12px;color:#aaa;min-width:36px}
@@ -1563,7 +1839,11 @@ function imgSC(img:ImageInfo){return{'sc-u':img.status==='unlabeled','sc-l':img.
 .main-area{display:flex;flex:1;overflow:hidden}
 .nav-panel{width:200px;background:#252525;border-right:1px solid #444;display:flex;flex-direction:column}
 .nav-header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;font-size:13px;font-weight:600;border-bottom:1px solid #333;color:#aaa}
-.nav-filter{width:94px}
+.image-filter-content{display:grid;gap:7px}
+.image-filter-label{font-size:12px;font-weight:600}
+.image-filter-select{width:100%}
+.image-filter-content small{color:#606266;line-height:1.4}
+.image-filter-content > .el-button{justify-self:start;margin:0}
 .nav-list{flex:1;overflow-y:auto}
 .nav-empty{padding:16px 8px;text-align:center;font-size:12px;color:#999}
 .nav-item{display:flex;align-items:center;gap:8px;padding:6px 8px;cursor:pointer;border-bottom:1px solid #333;border-left:3px solid transparent;transition:all .15s}
@@ -1584,9 +1864,14 @@ function imgSC(img:ImageInfo){return{'sc-u':img.status==='unlabeled','sc-l':img.
 .class-section .class-list{flex:1;min-height:0;overflow-y:auto}
 .annotations-section{flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
 .ann-list{height:calc(var(--ann-row-height) * 10);flex:0 1 auto;min-height:0;overflow-y:auto;position:relative}
-.display-options{display:flex;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;flex-shrink:0}
+.display-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:center;gap:3px 8px;padding:6px 10px;flex-shrink:0}
 .display-options :deep(.el-checkbox){color:#ddd;margin-right:0;height:22px}
 .display-options :deep(.el-checkbox__label){font-size:11px;padding-left:4px;line-height:18px}
+.preview-progress{font-size:12px;color:#9ae9f8;white-space:nowrap}
+.preview-form-help{color:#606266;margin-left:8px;line-height:1.4}
+.inference-mode-help{flex-basis:100%;color:#606266;line-height:1.4;padding-top:7px}
+.inference-model-field{width:100%}
+.ok-action{min-width:104px;font-weight:600}
 .selected-summary{padding:6px 12px;background:#15354e;font-size:12px;color:#d2eaff;overflow-wrap:anywhere;flex-shrink:0}
 .ann-confidence{display:block;color:#93caff;font-size:11px;line-height:14px}
 .panel-section{border-bottom:1px solid #333}.panel-title{padding:10px 12px;font-size:13px;font-weight:600;color:#aaa;flex-shrink:0}

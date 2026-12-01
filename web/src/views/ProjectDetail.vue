@@ -47,7 +47,7 @@
           @click="router.push(`/project/${id}/inference`)"
         >
           <el-icon><Aim /></el-icon>
-          在线推断
+          在线推理
         </el-button>
         <el-button
           class="hbtn hbtn--violet"

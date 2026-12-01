@@ -2,6 +2,7 @@
 import unittest
 import tempfile
 from pathlib import Path
+from datetime import datetime
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,8 +14,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from server.database import Base
-from server.models import Project, Image, DefectClass, Annotation
-from server.routers.annotations import get_annotations, save_annotations
+from server.models import Project, Image, DefectClass, Annotation, TrainTask
+from server.routers.annotations import append_inference_annotations, get_annotations, save_annotations
 from server.routers import inference
 from server.schemas.annotation import AnnotationBatchSave, AnnotationCreate
 
@@ -39,6 +40,39 @@ class AnnotationConfidenceTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
+
+    def test_inference_append_preserves_manual_rows_deduplicates_and_respects_ok(self):
+        manual = AnnotationBatchSave(annotations=[{"class_id":self.cls.id,"polygon":POLYGON}])
+        original = save_annotations(self.image.id,manual,self.db)[0]
+        prediction = AnnotationBatchSave(annotations=[{
+            "class_id":self.cls.id,"polygon":[{"x":p["x"]+.1,"y":p["y"]} for p in POLYGON],
+            "confidence":.82,
+        }])
+        added = append_inference_annotations(self.image.id,prediction,self.db)
+        self.assertEqual(added.appended,1)
+        self.assertEqual(added.annotations[0].id,original.id)
+        self.assertEqual(added.annotations[1].confidence,.82)
+        self.assertEqual(append_inference_annotations(self.image.id,prediction,self.db).appended,0)
+        self.image.status='reviewed'
+        self.db.commit()
+        skipped = append_inference_annotations(self.image.id,manual,self.db)
+        self.assertEqual((skipped.status,skipped.appended,len(skipped.annotations)),('reviewed',0,2))
+
+    def test_quick_inference_resolves_latest_available_best_for_this_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stamp=datetime(2026,1,1)
+            tasks=[]
+            for i,status in enumerate(('completed','completed','training')):
+                path=Path(directory)/str(i)/'best.pt'
+                path.parent.mkdir()
+                path.write_bytes(b'fixture')
+                tasks.append(TrainTask(project_id=self.project.id,task_name=str(i),status=status,
+                                       finished_at=stamp,best_model_path=str(path)))
+            self.db.add_all(tasks)
+            self.db.commit()
+            _,selected,_,path=inference._annotation_model_context(self.project.id,0,'',self.db)
+            self.assertEqual(selected.id,tasks[1].id)
+            self.assertEqual(path,tasks[1].best_model_path)
 
     def test_mixed_annotations_keep_confidence_after_save_reload_and_edit(self):
         data = [{"class_id": self.cls.id, "polygon": POLYGON, "confidence": score}
@@ -139,6 +173,19 @@ class AnnotationConfidenceTests(unittest.TestCase):
         self.assertEqual(model.predict.call_args.kwargs["conf"], 0.7)
         self.assertEqual([a["confidence"] for a in output["annotations"]], [0.8])
         self.assertEqual(len(output["annotations"][0]["polygon"]), 4)
+
+    def test_preview_resize_and_iou_keep_polygon_in_original_coordinates(self):
+        result = {"num_detections":1, "scores":[.9], "classes":[0],
+                  "boxes":[[6,8,18,24]], "masks":[]}
+        with ExitStack() as stack:
+            self.mock_context(stack,"det",Mock())
+            predict = stack.enter_context(patch("core.inference.infer_single_image", return_value=result))
+            output = inference.infer_annotation_current({"image_id":self.image.id,
+                "project_id":self.project.id,"conf":.15,"iou":.62,"resize_size":60,"device":"cpu"},self.db)
+        self.assertEqual(predict.call_args.kwargs["iou_thresh"], .62)
+        self.assertEqual(predict.call_args.kwargs["image"].shape, (60,60,3))
+        self.assertAlmostEqual(output["annotations"][0]["polygon"][0]["x"], .1)
+        self.assertEqual(output["annotations"][0]["bbox"]["x1"], 10)
 
     def test_classification_leaves_low_confidence_images_unlabeled(self):
         second = Image(project_id=self.project.id, filename="second.png", file_path="second.png")

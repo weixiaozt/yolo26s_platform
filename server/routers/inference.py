@@ -8,12 +8,13 @@ import math
 
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Body
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -274,7 +275,7 @@ def _run_obb_inference(model, img_array, filename, project_id, task_id, conf, io
             ys = [p["y"] for p in pts]
             detections.append({
                 "class_id": cid,
-                "class_name": cn.get(cid, f"C{cid}"),
+                "class_name": cn.get(cid, f"类别 {cid}"),
                 "confidence": round(float(cf), 4),
                 # 4 点旋转矩形（前端连线即可）
                 "polygon": pts,
@@ -293,18 +294,17 @@ def _run_obb_inference(model, img_array, filename, project_id, task_id, conf, io
     # 用类别 id 决定颜色（BGR）
     palette = [(76,76,255),(76,255,103),(45,165,230),(255,144,76),(204,128,189),
                (193,166,12),(193,89,89),(0,128,255),(128,255,128)]
+    from core.inference_labels import detection_label, draw_detection_labels, readable_detection_color
 
+    labels = []
     for det in detections:
-        color = palette[det["class_id"] % len(palette)]
+        color = readable_detection_color(palette[det["class_id"] % len(palette)])
         pts = np.array([[p["x"], p["y"]] for p in det["polygon"]], dtype=np.int32)
         cv2.polylines(overlay, [pts], isClosed=True, color=color, thickness=2)
-        # 标签框（用第一个点上方）
-        label = f"{det['class_name']} {det['confidence']:.2f}"
-        x0, y0 = int(pts[0][0]), int(pts[0][1])
-        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-        cv2.rectangle(overlay, (x0, max(0, y0 - th - 4)), (x0 + tw + 4, y0), color, -1)
-        cv2.putText(overlay, label, (x0 + 2, max(th, y0 - 2)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        x0, y0 = pts.min(axis=0)
+        labels.append((x0, y0, color, detection_label(det['class_name'], det['class_id'], det['confidence'])))
+    if labels:
+        draw_detection_labels(overlay, labels)
 
     # ---- 保存图片（original + overlay） ----
     infer_dir = settings.runs_path / "inference"
@@ -487,7 +487,10 @@ def _run_inference_core(
         )
 
     # seg / det 走滑窗
-    from core.inference import infer_single_image
+    from core.inference import CLASS_COLORS, infer_single_image
+    from core.inference_labels import detection_label, draw_detection_labels
+
+    class_names = _resolve_class_names(model, project_id, db)
     result = infer_single_image(
         model=model, image=img_array,
         crop_size=crop_size, overlap=overlap,
@@ -497,7 +500,17 @@ def _run_inference_core(
         use_morphology=use_morphology,
         dilate_kernel=dilate_kernel,
         erode_kernel=erode_kernel,
+        class_names=class_names,
     )
+
+    mask_labels = []
+    for box, score, cls_id, mask in zip(result['boxes'], result['scores'], result['classes'], result['masks']):
+        if mask is not None:
+            cid = int(cls_id)
+            mask_labels.append((box[0], box[1], CLASS_COLORS[cid % len(CLASS_COLORS)],
+                                detection_label(class_names.get(cid), cid, float(score))))
+    if mask_labels:
+        draw_detection_labels(result['mask_image'], mask_labels)
 
     # 保存到磁盘
     infer_dir = settings.runs_path / "inference"
@@ -510,9 +523,6 @@ def _run_inference_core(
         cv2.imwrite(str(infer_dir / f"{rid}_{name}.png"), img)
     url_pfx = "/static/storage/runs/inference"
 
-    # 加载类别名称映射（DB 找不到时用 model.names 兜底）
-    class_names = _resolve_class_names(model, project_id, db)
-
     # 检测列表
     detections = []
     for i in range(result["num_detections"]):
@@ -520,7 +530,7 @@ def _run_inference_core(
         cid = int(result["classes"][i])
         detections.append({
             "class_id": cid,
-            "class_name": class_names.get(cid, f"C{cid}"),
+            "class_name": class_names.get(cid, f"类别 {cid}"),
             "confidence": round(float(result["scores"][i]), 4),
             "bbox": {"x1": int(box[0]), "y1": int(box[1]), "x2": int(box[2]), "y2": int(box[3])},
         })
@@ -630,7 +640,7 @@ def _annotation_model_context(project_id: int, task_id: int, model_path: str, db
                     TrainTask.status.in_(["completed", "cancelled"]),
                     TrainTask.best_model_path.isnot(None),
                 )
-                .order_by(func.coalesce(TrainTask.finished_at, TrainTask.created_at).desc())
+                .order_by(func.coalesce(TrainTask.finished_at, TrainTask.created_at).desc(), TrainTask.id.desc())
                 .all()
             )
             for t in tasks:
@@ -748,6 +758,10 @@ def _poly_meta(poly, w: int, h: int):
 @router.post("/annotation-current")
 def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_db)):
     conf_threshold = _annotation_confidence(body)
+    iou = _annotation_threshold(body.get("iou", 0.5), "IoU")
+    resize_value = body.get("resize_size", 0)
+    if type(resize_value) is not int or not 0 <= resize_value <= 8192:
+        raise HTTPException(422, "Resize 必须是 0～8192 之间的整数")
     image_id = int(body.get("image_id") or 0)
     task_id = int(body.get("task_id") or 0)
     model_path = body.get("model_path") or ""
@@ -761,6 +775,12 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
         raise HTTPException(400, "分类项目请使用批量推理标注")
 
     h, w = img_array.shape[:2]
+    if resize_value and resize_value != max(h, w):
+        scale = resize_value / max(h, w)
+        infer_w, infer_h = max(1, int(w*scale)), max(1, int(h*scale))
+        img_array = cv2.resize(img_array, (infer_w, infer_h), interpolation=cv2.INTER_CUBIC)
+    else:
+        infer_w, infer_h = w, h
     maps = _class_maps(project_id, db)
     model = _get_model(mp, task_type=task_type, device=device)
     seg_names = _resolve_class_names(model, project_id, db) if task_type == "seg" else {}
@@ -770,7 +790,7 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
     skipped = 0
 
     if task_type == "obb":
-        pred = model.predict(img_array, verbose=False, conf=conf_threshold, iou=0.5, device=device if device != "cpu" else "cpu")
+        pred = model.predict(img_array, verbose=False, conf=conf_threshold, iou=iou, device=device if device != "cpu" else "cpu")
         r0 = pred[0] if pred else None
         obb = getattr(r0, "obb", None) if r0 is not None else None
         if obb is not None and obb.xyxyxyxy is not None and len(obb) > 0:
@@ -785,7 +805,7 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
                     skipped += 1
                     continue
                 poly = [
-                    {"x": max(0, min(1, float(p[0]) / w)), "y": max(0, min(1, float(p[1]) / h))}
+                    {"x": max(0, min(1, float(p[0]) / infer_w)), "y": max(0, min(1, float(p[1]) / infer_h))}
                     for p in poly_px
                 ]
                 meta = _poly_meta(poly, w, h)
@@ -813,7 +833,7 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
             crop_size=crop_size,
             overlap=overlap,
             conf_thresh=conf_threshold,
-            iou_thresh=0.5,
+            iou_thresh=iou,
             resize_size=None,
             device=device,
             use_morphology=use_morphology,
@@ -833,9 +853,9 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
             box = result["boxes"][i]
             poly = []
             if task_type == "seg" and i < len(result.get("masks", [])):
-                poly = _mask_polygon(result["masks"][i], w, h)
+                poly = _mask_polygon(result["masks"][i], infer_w, infer_h)
             if len(poly) < 3:
-                poly = _box_polygon(box[0], box[1], box[2], box[3], w, h)
+                poly = _box_polygon(box[0], box[1], box[2], box[3], infer_w, infer_h)
 
             meta = _poly_meta(poly, w, h)
             annotations.append({
@@ -858,7 +878,10 @@ def infer_annotation_current(body: dict = Body(...), db: Session = Depends(get_d
 
 def _annotation_confidence(body: dict, default: float = 0.35) -> float:
     """保持旧请求默认值，拒绝无效阈值；0 是合法输入。"""
-    value = body.get("conf", default)
+    return _annotation_threshold(body.get("conf", default), "置信度")
+
+
+def _annotation_threshold(value, label) -> float:
     try:
         if isinstance(value, bool):
             raise ValueError()
@@ -867,7 +890,7 @@ def _annotation_confidence(body: dict, default: float = 0.35) -> float:
             raise ValueError()
         return value
     except (TypeError, ValueError):
-        raise HTTPException(422, "置信度必须是 0～1 之间的数字")
+        raise HTTPException(422, f"{label}必须是 0～1 之间的数字")
 
 
 @router.post("/annotation-cls-batch")
@@ -1022,7 +1045,7 @@ def run_inference_by_image_id(
 @router.get("/project-images")
 def list_project_images_for_inference(
     project_id: int = Query(...),
-    status: str = Query(default="labeled", description="labeled / reviewed / all"),
+    status: Literal["all", "labeled", "unlabeled", "reviewed"] = Query(default="labeled"),
     class_id: int | None = Query(default=None, description="按 class_id 过滤（cls 项目）"),
     limit: int = Query(default=100, ge=1, le=2000),
     sample: bool = Query(default=True, description="True=随机抽样, False=按创建时间倒序"),
@@ -1035,8 +1058,14 @@ def list_project_images_for_inference(
     from ..models.image import Image as ImageModel
 
     q = db.query(ImageModel).filter(ImageModel.project_id == project_id)
-    if status == "labeled":
-        q = q.filter(ImageModel.status.in_(["labeled", "reviewed"]))
+    if status in ("labeled", "unlabeled"):
+        from ..models.annotation import Annotation
+
+        kind = db.query(Project.task_type).filter(Project.id == project_id).scalar()
+        has_label = (ImageModel.class_id.is_not(None) if kind == "cls" else
+                     db.query(Annotation.id).filter(Annotation.image_id == ImageModel.id).exists())
+        labeled = or_(ImageModel.status == "reviewed", has_label)
+        q = q.filter(labeled if status == "labeled" else ~labeled)
     elif status == "reviewed":
         q = q.filter(ImageModel.status == "reviewed")
     if class_id is not None:

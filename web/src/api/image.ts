@@ -13,6 +13,7 @@ export interface ImageInfo {
   reviewer: string | null
   created_at: string
   annotation_count: number
+  annotation_class_ids?: number[] | null
   class_id?: number | null  // cls 项目专用：图级分类的类别 id
 }
 
@@ -31,6 +32,7 @@ interface ImageListParams {
   status?: string
   class_id?: number
   class_ids?: string
+  include_annotation_classes?: boolean
   classification_filter?: Exclude<ImageListFilter, 'all'>
 }
 

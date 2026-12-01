@@ -50,7 +50,7 @@ from ..models.defect_class import DefectClass
 
 
 def _merge_close_polygons_by_class(annotations, class_map, img_w, img_h,
-                                   cluster_thresh=80, closing_kernel=100):
+                                   cluster_thresh=80, closing_kernel=100, preserve_instances=()):
     """把同类相邻 polygon 合并成一个 instance。
 
     场景：大缺陷被分多次涂抹生成 N 个独立 annotation（YOLO 实例分割视角
@@ -66,7 +66,7 @@ def _merge_close_polygons_by_class(annotations, class_map, img_w, img_h,
     参数（基于项目 8 实测段间距分布 median=58 P75=219 max=635 px 选定）：
       - cluster_thresh=80: 段间距 < 80 px 视为同一缺陷的多段。超过则视为
         独立缺陷，保留不合。
-      - closing_kernel=100: 簇内段间隙用 30 px 核闭运算桥接。
+      - closing_kernel: 簇内段间隙用该尺寸的闭运算核桥接。
 
     Returns: [(cls_index, [(x_norm, y_norm), ...]), ...]
     """
@@ -100,8 +100,8 @@ def _merge_close_polygons_by_class(annotations, class_map, img_w, img_h,
 
     out = []
     for cls_index, polys in groups.items():
-        if len(polys) == 1:
-            out.append((cls_index, polys[0]))
+        if len(polys) == 1 or cls_index in preserve_instances:
+            out.extend((cls_index, poly) for poly in polys)
             continue
 
         # 计算每个 polygon 的 bbox（像素坐标）
@@ -200,6 +200,9 @@ def build_dataset_from_db(
         raise ValueError(f"项目不存在: {project_id}")
 
     class_map, class_names = _yolo_class_order(project_id, db)
+    # 漏液细线是独立实例，即使相距很近也应保留原轮廓。
+    preserve_instances = {index for index, name in enumerate(class_names)
+                          if name.strip().casefold() in {"漏液", "leakage"}}
 
     # 查询图像（只取已标注/已审核的 + 无标注的背景图）
     status_filter = ["labeled", "reviewed"] if not only_reviewed else ["reviewed"]
@@ -267,6 +270,7 @@ def build_dataset_from_db(
         merged = _merge_close_polygons_by_class(
             annotations, class_map, img_w, img_h,
             cluster_thresh=80, closing_kernel=100,
+            preserve_instances=preserve_instances,
         )
         lines = []
         for cls_index, poly in merged:
@@ -1022,25 +1026,19 @@ def prepare_full_dataset(
     # sliding_window 需要的是 mask 格式，但我们的标注已经是 YOLO 格式
     # 所以这里跳过 sliding_window 的 mask→YOLO 转换，直接构建数据集
 
-    # ---- 阶段 2b: 直接用 YOLO 标注构建滑窗数据集 ----
-    # 如果 resize 后图像 == crop_size，不需要滑窗
-    if target_h == crop_size and target_w == crop_size:
-        # 不需要滑窗，直接用 raw 的 images + labels
-        cropped_dir = raw_dir
-    else:
-        # 需要滑窗切割图像，并对应裁剪标注
-        if progress_callback:
-            progress_callback(2, 4, "滑窗切割...")
-        cropped_dir = str(task_dir / "cropped")
-        _sliding_window_with_yolo_labels(
-            image_dir=resized_img_dir,
-            label_dir=raw_lbl_dir,
-            output_dir=cropped_dir,
-            crop_size=crop_size,
-            overlap=overlap,
-            img_h=target_h,
-            img_w=target_w,
-        )
+    # 即使只产生一个切片，也要使用预处理后的图像，保留 Resize 和形态学通道。
+    if progress_callback:
+        progress_callback(2, 4, "滑窗切割...")
+    cropped_dir = str(task_dir / "cropped")
+    _sliding_window_with_yolo_labels(
+        image_dir=resized_img_dir,
+        label_dir=raw_lbl_dir,
+        output_dir=cropped_dir,
+        crop_size=crop_size,
+        overlap=overlap,
+        img_h=target_h,
+        img_w=target_w,
+    )
 
     # ---- 阶段 3: 数据集划分 ----
     if progress_callback:
@@ -1110,6 +1108,7 @@ def _sliding_window_with_yolo_labels(
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     from core.sliding_window import compute_window_positions
+    from shapely import Polygon, box, make_valid
 
     img_dir = Path(image_dir)
     lbl_dir = Path(label_dir)
@@ -1121,6 +1120,13 @@ def _sliding_window_with_yolo_labels(
     img_files = sorted(img_dir.glob("*.png"))
     if not img_files:
         return
+
+    def polygon_parts(geometry):
+        if geometry.geom_type == "Polygon":
+            yield geometry
+        elif geometry.geom_type in ("MultiPolygon", "GeometryCollection"):
+            for part in geometry.geoms:
+                yield from polygon_parts(part)
 
     def process_one_image(img_path):
         """处理单张图片的滑窗切割"""
@@ -1140,10 +1146,13 @@ def _sliding_window_with_yolo_labels(
                 parts = line.split()
                 cls_id = int(parts[0])
                 coords = list(map(float, parts[1:]))
-                points = []
-                for i in range(0, len(coords), 2):
-                    points.append((coords[i] * w, coords[i + 1] * h))
-                annotations.append((cls_id, points))
+                if len(coords) < 6 or len(coords) % 2:
+                    continue
+                geom = Polygon([(x*w,y*h) for x,y in zip(coords[::2],coords[1::2])])
+                if not geom.is_valid:
+                    geom = make_valid(geom)
+                if not geom.is_empty and geom.area > 0:
+                    annotations.append((cls_id,geom,geom.bounds))
 
         y_positions = compute_window_positions(h, crop_size, overlap)
         x_positions = compute_window_positions(w, crop_size, overlap)
@@ -1158,31 +1167,27 @@ def _sliding_window_with_yolo_labels(
                     crop = padded
 
                 crop_name = f"{img_path.stem}_{y_start:04d}_{x_start:04d}"
-                cv2.imwrite(str(out_img / f"{crop_name}.png"), crop)
+                tile_path = out_img / f"{crop_name}.png"
+                if h == crop_size and w == crop_size:
+                    _link_or_copy(str(img_path), str(tile_path))
+                else:
+                    cv2.imwrite(str(tile_path), crop)
 
                 crop_lines = []
-                for cls_id, points in annotations:
-                    local_points = []
-                    for px, py in points:
-                        lx = max(0.0, min(px - x_start, crop_size))
-                        ly = max(0.0, min(py - y_start, crop_size))
-                        local_points.append((lx, ly))
-
-                    inside = any(0 < lx < crop_size and 0 < ly < crop_size for lx, ly in local_points)
-                    if not inside:
+                right,bottom=x_start+crop_size,y_start+crop_size
+                window=box(x_start,y_start,right,bottom)
+                for cls_id, geom, (x1,y1,x2,y2) in annotations:
+                    if x2<=x_start or x1>=right or y2<=y_start or y1>=bottom:
                         continue
-                    if len(local_points) < 3:
-                        continue
-                    pts_array = np.array(local_points, dtype=np.float32)
-                    area = cv2.contourArea(pts_array)
-                    # 阈值 9 是 3x3 像素的最小可学物体，适配工业微小缺陷（如硅片
-                    # 崩边在 4096 → resize 2048 后只剩 3x3 = 9 px²，原阈值 25 会
-                    # 把整个崩边类别滤掉，导致训练集类别不全。
-                    if area < 9:
-                        continue
-
-                    coords_str = " ".join(f"{lx / crop_size:.6f} {ly / crop_size:.6f}" for lx, ly in local_points)
-                    crop_lines.append(f"{cls_id} {coords_str}")
+                    # 多边形可穿过切片而没有一个原顶点落在内部，须计算真实交集。
+                    clipped = geom if x_start<=x1 and y_start<=y1 and x2<=right and y2<=bottom else geom.intersection(window)
+                    for part in polygon_parts(clipped):
+                        if part.area < 9:
+                            continue
+                        points=part.exterior.coords[:-1]
+                        coords_str=" ".join(f"{(px-x_start)/crop_size:.6f} {(py-y_start)/crop_size:.6f}"
+                                            for px,py in points)
+                        crop_lines.append(f"{cls_id} {coords_str}")
 
                 lbl_out_path = out_lbl / f"{crop_name}.txt"
                 lbl_out_path.write_text("\n".join(crop_lines) + ("\n" if crop_lines else ""))

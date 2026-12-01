@@ -37,6 +37,10 @@ export const annotationApi = {
       annotator,
     }),
 
+  appendInference: (imageId: number, annotations: AnnotationData[], signal?: AbortSignal) =>
+    api.post<{status:string; appended:number; annotations:AnnotationOut[]}>(
+      `/images/${imageId}/annotations/append-inference`, { annotations }, { signal }),
+
   /** 删除单个标注 */
   delete: (annotationId: number) =>
     api.delete(`/annotations/${annotationId}`),
@@ -46,12 +50,14 @@ export const annotationApi = {
 
   inferCurrent: (payload: {
     conf?: number
+    iou?: number
+    resize_size?: number
     image_id: number
     project_id: number
     task_id?: number
     model_path?: string
-  }) =>
-    api.post<InferAnnotationResult>('/inference/annotation-current', payload),
+  }, signal?: AbortSignal) =>
+    api.post<InferAnnotationResult>('/inference/annotation-current', payload, { signal, timeout: 300000 }),
 
   inferClassBatch: (payload: {
     conf?: number
