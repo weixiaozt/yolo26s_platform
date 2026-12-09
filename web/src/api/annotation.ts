@@ -41,6 +41,9 @@ export const annotationApi = {
     api.post<{status:string; appended:number; annotations:AnnotationOut[]}>(
       `/images/${imageId}/annotations/append-inference`, { annotations }, { signal }),
 
+  complete: (imageId: number) =>
+    api.post<{status:'labeled'}>(`/images/${imageId}/annotations/complete`),
+
   /** 删除单个标注 */
   delete: (annotationId: number) =>
     api.delete(`/annotations/${annotationId}`),

@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from server.database import Base
 from server.models import Project, Image, DefectClass, Annotation, TrainTask
-from server.routers.annotations import append_inference_annotations, get_annotations, save_annotations
+from server.routers.annotations import append_inference_annotations, complete_annotations, get_annotations, save_annotations
 from server.routers import inference
 from server.schemas.annotation import AnnotationBatchSave, AnnotationCreate
 
@@ -40,6 +40,24 @@ class AnnotationConfidenceTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self.engine.dispose()
+
+    def test_completion_preserves_saved_annotations_and_only_accepts_positive_images(self):
+        with self.assertRaises(HTTPException) as empty:
+            complete_annotations(self.image.id,self.db)
+        self.assertEqual(empty.exception.status_code,409)
+        self.db.rollback()
+        original=save_annotations(self.image.id,AnnotationBatchSave(annotations=[{
+            'class_id':self.cls.id,'polygon':POLYGON,'confidence':.55,
+        }]),self.db)[0]
+        self.image.status='labeling';self.db.commit()
+        self.assertEqual(complete_annotations(self.image.id,self.db),{'status':'labeled'})
+        retained=get_annotations(self.image.id,self.db)[0]
+        self.assertEqual(retained.model_dump(),original.model_dump())
+        self.assertEqual(complete_annotations(self.image.id,self.db),{'status':'labeled'})
+        self.image.status='reviewed';self.db.commit()
+        with self.assertRaises(HTTPException) as reviewed:
+            complete_annotations(self.image.id,self.db)
+        self.assertEqual(reviewed.exception.status_code,409)
 
     def test_inference_append_preserves_manual_rows_deduplicates_and_respects_ok(self):
         manual = AnnotationBatchSave(annotations=[{"class_id":self.cls.id,"polygon":POLYGON}])

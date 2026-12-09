@@ -35,9 +35,12 @@
       </div>
       <div class="toolbar-status">
         <span class="save-indicator" :class="saveState">{{ saveStateText }}</span>
+        <el-button v-if="currentImage && currentImage.status!=='labeled' && currentImage.status!=='reviewed'"
+          class="status-action" type="primary" :loading="completingImage" :disabled="!canCompleteImage || annotationEditsLocked"
+          title="保留已有标注，把图片状态改为已标注" @click="completeCurrentImage">完成标注</el-button>
         <el-button v-if="currentImage?.status!=='reviewed'" :disabled="!currentImage || annotationEditsLocked" @click="markAsOk"
-          class="ok-action" type="success">标注为OK</el-button>
-        <el-button v-else :disabled="annotationEditsLocked" @click="unmarkOk" class="ok-action" type="warning">取消OK</el-button>
+          class="status-action" type="success">标注为OK</el-button>
+        <el-button v-else :disabled="annotationEditsLocked" @click="unmarkOk" class="status-action" type="warning">取消OK</el-button>
       </div>
     </div>
     <div class="inference-toolbar" role="region" aria-label="推理功能区">
@@ -123,11 +126,21 @@
         <div class="panel-section annotations-section">
           <div class="panel-title">标注列表 ({{ annotations.length }})</div>
           <div v-if="selectedAnnotation" class="selected-summary" aria-live="polite">
-            <span>{{ selectedAnnIndices.size>1 ? `已选 ${selectedAnnIndices.size} 个 · 当前` : '已选' }}</span>
-            #{{ selectedAnnIdx+1 }} {{ clsName(selectedAnnotation.class_id) }}
-            <span v-if="showConfidence && selectedAnnotation.confidence != null">
-              · 推理 {{ formatConfidence(selectedAnnotation.confidence) }}
-            </span>
+            <div class="selected-summary-text">
+              <span>{{ selectedAnnIndices.size>1 ? `已选 ${selectedAnnIndices.size} 个` : `已选 #${selectedAnnIdx+1}` }}</span>
+              <span v-if="showConfidence && selectedAnnotation.confidence != null">
+                · 推理 {{ formatConfidence(selectedAnnotation.confidence) }}
+              </span>
+            </div>
+            <el-select class="reclassify-select" size="small" aria-label="更改类别" placeholder="选择类别"
+              :model-value="selectedCommonClassId" :disabled="annotationEditsLocked || !canEditSelectedClasses || isDrawing"
+              @visible-change="rememberReclassifyTargets" @change="reclassifySelection">
+              <el-option v-for="cls in defectClasses" :key="cls.id" :value="cls.id" :label="cls.name">
+                <span class="reclassify-option">
+                  <span class="class-dot" :style="{background:cls.color}"></span>{{ cls.name }}
+                </span>
+              </el-option>
+            </el-select>
           </div>
           <div class="ann-list" ref="annListRef" role="listbox" aria-label="标注对象" aria-multiselectable="true">
           <div v-if="annotations.length===0" class="empty-hint">暂无标注</div>
@@ -251,6 +264,13 @@ const selectedClassId = ref<number>(0)
 const selectedAnnIdx = ref(-1)
 const selectedAnnIndices = ref(new Set<number>())
 const selectedAnnotation = computed(() => annotations.value[selectedAnnIdx.value])
+let reclassifySnapshot: {imageId:number;targets:{index:number;annotation:AnnotationData}[]}|null=null
+const canEditSelectedClasses = computed(()=>loadedAnnotationsId.value===currentImageId.value&&
+  currentImage.value?.status!=='reviewed'&&selectedAnnIndices.value.size>0&&defectClasses.value.length>1)
+const selectedCommonClassId = computed(()=>{
+  const classId=selectedAnnotation.value?.class_id
+  return [...selectedAnnIndices.value].every(index=>annotations.value[index]?.class_id===classId)?classId:undefined
+})
 const annListRef = ref<HTMLElement>()
 const currentTool = ref('select')
 const brushSize = ref(2)
@@ -270,7 +290,10 @@ const quickRun = ref(false)
 const inferenceBusy = computed(()=>inferenceRunning.value)
 const activeInferenceMode = ref<InferenceMode>('preview')
 const markingOk = ref(false)
-const annotationEditsLocked = computed(()=>markingOk.value||(inferenceRunning.value&&activeInferenceMode.value==='annotate'))
+const completingImage = ref(false)
+const imageStatusChanging = computed(()=>markingOk.value||completingImage.value)
+const annotationEditsLocked = computed(()=>imageStatusChanging.value||(inferenceRunning.value&&activeInferenceMode.value==='annotate'))
+const canCompleteImage = computed(()=>loadedAnnotationsId.value===currentImageId.value&&annotations.value.length>0)
 const previewStopRequested = ref(false)
 const previewDone = ref(0)
 const previewTotal = ref(0)
@@ -642,7 +665,7 @@ onMounted(async()=>{
   rootRef.value?.focus()
 })
 onBeforeRouteLeave(async()=>{
-  if(markingOk.value||switchingImage)return false
+  if(imageStatusChanging.value||switchingImage)return false
   finishCanvasGesture()
   return confirmSaveBeforeLeaving()
 })
@@ -665,7 +688,7 @@ function onBeforeUnload(e:BeforeUnloadEvent){
     e.preventDefault()
     e.returnValue=''
     // 不和还没完成的保存并发，以免旧快照最后落库覆盖新标注。
-    if(saveInFlight||markingOk.value)return
+    if(saveInFlight||imageStatusChanging.value)return
     try{
       const token=localStorage.getItem('token')
       if(!token)return
@@ -719,7 +742,7 @@ function imagesForInference(scope:typeof previewScope.value){
 
 async function runConfiguredInference(){
   const model=selectedInferModel.value
-  if(!model||inferenceBusy.value)return
+  if(!model||inferenceBusy.value||imageStatusChanging.value)return
   const config={...previewConfig}
   if(![config.conf,config.iou].every(v=>Number.isFinite(v)&&v>=0&&v<=1)||
      !Number.isInteger(config.resize_size)||config.resize_size<0||config.resize_size>8192){
@@ -744,7 +767,7 @@ async function runConfiguredInference(){
 
 async function runQuickInference(){
   const image=currentImage.value
-  if(!image||image.status==='reviewed'||inferenceBusy.value)return
+  if(!image||image.status==='reviewed'||inferenceBusy.value||imageStatusChanging.value)return
   quickRun.value=true
   try{
     // 不指定任务，API 取该项目最近可用且可读取的 best.pt。
@@ -753,7 +776,7 @@ async function runQuickInference(){
 }
 
 async function executeInference(images:ImageInfo[],mode:InferenceMode,config:InferenceOptions,model?:InferenceModelInfo){
-  if(inferenceRunning.value)return
+  if(inferenceRunning.value||imageStatusChanging.value)return
   if(mode==='annotate'&&(isDrawing.value||isBrushing||isErasing||circleStart||rectStart||boxEraserStart)){
     ElMessage.warning('请先完成或取消正在绘制的标注')
     return
@@ -1330,6 +1353,26 @@ async function markAsOk(){
     if(dirty.value)queueAutoSave()
   }
 }
+async function completeCurrentImage(){
+  if(!canCompleteImage.value||annotationEditsLocked.value||switchingImage)return
+  if(isDrawing.value){ElMessage.warning('请先完成或取消正在绘制的标注');return}
+  finishCanvasGesture()
+  const imageId=currentImageId.value
+  completingImage.value=true
+  try{
+    if(!(await handleSave({silent:true,immediate:true}))){
+      ElMessage.error('当前标注保存失败，未完成标注')
+      return
+    }
+    const {data}=await annotationApi.complete(imageId)
+    if(currentImageId.value!==imageId)return
+    setLocalImageStatus(data.status)
+    ElMessage.success('已完成标注')
+  }catch(e:any){
+    ElMessage.error('完成标注失败：'+(e?.response?.data?.detail||e?.message||''))
+  }finally{completingImage.value=false}
+}
+
 async function unmarkOk(){
   if(!currentImage.value)return
   const newStatus=annotations.value.length>0?'labeled':'unlabeled'
@@ -1476,6 +1519,43 @@ async function selectAnn(idx:number,toggle=false){
   if(toggle&&indices.has(idx))indices.delete(idx)
   else indices.add(idx)
   applySelection(indices,indices.has(idx)?idx:selectedAnnIdx.value)
+}
+
+function rememberReclassifyTargets(open:boolean){
+  if(!open)return
+  reclassifySnapshot=null
+  if(!canEditSelectedClasses.value||annotationEditsLocked.value||switchingImage||isDrawing.value)return
+  finishCanvasGesture()
+  const targets=[...selectedAnnIndices.value].flatMap(index=>{
+    const annotation=annotations.value[index]
+    return annotation?[{index,annotation}]:[]
+  })
+  if(targets.length)reclassifySnapshot={imageId:currentImageId.value,targets}
+}
+
+function reclassifySelection(classId:number){
+  const snapshot=reclassifySnapshot
+  reclassifySnapshot=null
+  if(!snapshot||annotationEditsLocked.value||switchingImage||isDrawing.value||
+     !defectClasses.value.some(cls=>cls.id===classId))return
+  const {imageId,targets}=snapshot
+  const indices=selectedAnnIndices.value
+  if(currentImageId.value!==imageId||!canEditSelectedClasses.value||targets.length!==indices.size||
+     targets.some(({index,annotation})=>!indices.has(index)||annotations.value[index]!==annotation)){
+    ElMessage.warning('选中的标注已变化，请重新选择')
+    return
+  }
+  const changed=targets.filter(({annotation})=>annotation.class_id!==classId)
+  if(!changed.length)return
+  pushUndo()
+  for(const {index,annotation} of changed){
+    // 旧分数反映原推理类别，改类后清除。
+    annotations.value[index]={...annotation,class_id:classId,class_name:undefined,class_color:undefined,confidence:null}
+  }
+  dirty.value=true
+  renderAnnotations()
+  showSelectionHandles()
+  scheduleAutoSave()
 }
 
 function centerSelectedAnnotation(){
@@ -1726,7 +1806,7 @@ async function confirmSaveBeforeLeaving(){
 }
 
 async function switchImage(id:number){
-  if(id===currentImageId.value||switchingImage||markingOk.value)return
+  if(id===currentImageId.value||switchingImage||imageStatusChanging.value)return
   switchingImage=true
   try{
     finishCanvasGesture()
@@ -1785,7 +1865,10 @@ function zoomFit(){
 }
 function onKD(e:KeyboardEvent){
   if(previewDialogOpen.value||filterOpen.value)return
-  if((e.target as HTMLElement)?.closest('input:not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"],[role="spinbutton"]'))return
+  const target=e.target as HTMLElement
+  const classSelectUndoRedo=e.ctrlKey&&['z','y'].includes(e.key.toLowerCase())&&
+    target?.matches('.reclassify-select input[aria-expanded="false"]')
+  if(!classSelectUndoRedo&&target?.closest('input:not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"],[role="spinbutton"]'))return
   if(annotationEditsLocked.value&&e.ctrlKey&&['z','y','s','v'].includes(e.key.toLowerCase())){e.preventDefault();return}
   if(e.key==='Control')ctrlDown.value=true
   else if(e.code==='Space'){e.preventDefault();spaceDown.value=true}
@@ -1871,8 +1954,15 @@ function imgSC(img:ImageInfo){return{'sc-u':img.status==='unlabeled','sc-l':img.
 .preview-form-help{color:#606266;margin-left:8px;line-height:1.4}
 .inference-mode-help{flex-basis:100%;color:#606266;line-height:1.4;padding-top:7px}
 .inference-model-field{width:100%}
-.ok-action{min-width:104px;font-weight:600}
-.selected-summary{padding:6px 12px;background:#15354e;font-size:12px;color:#d2eaff;overflow-wrap:anywhere;flex-shrink:0}
+.status-action{min-width:104px;font-weight:600}
+.selected-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:#15354e;font-size:12px;color:#d2eaff;overflow-wrap:anywhere;flex-shrink:0}
+.selected-summary-text{min-width:0}
+.reclassify-select{width:112px;flex-shrink:0}
+.reclassify-select :deep(.el-select__wrapper:not(.is-disabled)){background:#203f56;box-shadow:0 0 0 1px #58778d inset}
+.reclassify-select :deep(.el-select__wrapper.is-focused){box-shadow:0 0 0 1px #409eff inset}
+.reclassify-select :deep(.el-select__wrapper:not(.is-disabled) .el-select__placeholder),
+.reclassify-select :deep(.el-select__wrapper:not(.is-disabled) .el-select__caret){color:#e0effa}
+.reclassify-option{display:flex;align-items:center;gap:8px}
 .ann-confidence{display:block;color:#93caff;font-size:11px;line-height:14px}
 .panel-section{border-bottom:1px solid #333}.panel-title{padding:10px 12px;font-size:13px;font-weight:600;color:#aaa;flex-shrink:0}
 .class-list{padding:0 8px 10px}

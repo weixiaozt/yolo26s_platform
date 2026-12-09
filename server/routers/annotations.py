@@ -164,6 +164,21 @@ def append_inference_annotations(image_id: int, body: AnnotationBatchSave, db: S
     return output
 
 
+@router.post("/images/{image_id}/annotations/complete")
+def complete_annotations(image_id: int, db: Session = Depends(get_db)):
+    """Complete a positive image without rewriting its saved annotations."""
+    image = db.query(Image).filter(Image.id == image_id).with_for_update().first()
+    if image is None:
+        raise HTTPException(404, "图像不存在")
+    if image.status == "reviewed":
+        raise HTTPException(409, "这张图已标注为 OK")
+    if db.query(Annotation.id).filter(Annotation.image_id == image_id).first() is None:
+        raise HTTPException(409, "请先保存至少一个标注，再完成标注")
+    image.status = "labeled"
+    db.commit()
+    return {"status": "labeled"}
+
+
 @router.delete("/annotations/{annotation_id}", status_code=204)
 def delete_annotation(annotation_id: int, db: Session = Depends(get_db)):
     """删除单个标注"""
