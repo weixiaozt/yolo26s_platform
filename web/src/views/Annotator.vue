@@ -124,29 +124,47 @@
           </div>
         </div>
         <div class="panel-section annotations-section">
-          <div class="panel-title">标注列表 ({{ annotations.length }})</div>
-          <div v-if="selectedAnnotation" class="selected-summary" aria-live="polite">
-            <div class="selected-summary-text">
-              <span>{{ selectedAnnIndices.size>1 ? `已选 ${selectedAnnIndices.size} 个` : `已选 #${selectedAnnIdx+1}` }}</span>
-              <span v-if="showConfidence && selectedAnnotation.confidence != null">
-                · 推理 {{ formatConfidence(selectedAnnotation.confidence) }}
-              </span>
+          <div class="panel-title ann-header">
+            <span>标注列表 ({{ annotations.length }})</span>
+            <div class="reclassify-actions" @keydown.space.stop>
+              <el-button size="small" text :bg="reclassifyMode" :type="reclassifyMode ? 'primary' : 'info'"
+                aria-label="修改类别" :aria-pressed="reclassifyMode" :title="reclassifyMode ? '退出修改类别' : '修改类别'"
+                :disabled="!reclassifyMode && (!canReclassify || annotationEditsLocked || isDrawing)" @click="toggleReclassifyMode">
+                <el-icon><EditPen /></el-icon>
+              </el-button>
+              <template v-if="reclassifyMode && reclassifySelection.length">
+                <el-select v-model="reclassifyClassId" class="reclassify-select" size="small"
+                  aria-label="更改类别" placeholder="选择类别" :disabled="annotationEditsLocked || isDrawing">
+                  <el-option v-for="cls in defectClasses" :key="cls.id" :value="cls.id" :label="cls.name">
+                    <span class="reclassify-option">
+                      <span class="class-dot" :style="{background:cls.color}"></span>{{ cls.name }}
+                    </span>
+                  </el-option>
+                </el-select>
+                <el-button type="primary" size="small" text bg aria-label="应用并自动保存" title="应用并自动保存"
+                  :disabled="!canApplyReclassify || annotationEditsLocked || isDrawing" @click="applyReclassify">
+                  <el-icon><Check /></el-icon>
+                </el-button>
+              </template>
             </div>
-            <el-select class="reclassify-select" size="small" aria-label="更改类别" placeholder="选择类别"
-              :model-value="selectedCommonClassId" :disabled="annotationEditsLocked || !canEditSelectedClasses || isDrawing"
-              @visible-change="rememberReclassifyTargets" @change="reclassifySelection">
-              <el-option v-for="cls in defectClasses" :key="cls.id" :value="cls.id" :label="cls.name">
-                <span class="reclassify-option">
-                  <span class="class-dot" :style="{background:cls.color}"></span>{{ cls.name }}
-                </span>
-              </el-option>
-            </el-select>
           </div>
-          <div class="ann-list" ref="annListRef" role="listbox" aria-label="标注对象" aria-multiselectable="true">
+          <div v-if="selectedAnnotation && !reclassifyMode" class="selected-summary" aria-live="polite">
+            <span>{{ selectedAnnIndices.size>1 ? `已选 ${selectedAnnIndices.size} 个 · 当前` : '已选' }}</span>
+            #{{ selectedAnnIdx+1 }} {{ clsName(selectedAnnotation.class_id) }}
+            <span v-if="showConfidence && selectedAnnotation.confidence != null">
+              · 推理 {{ formatConfidence(selectedAnnotation.confidence) }}
+            </span>
+          </div>
+          <div class="ann-list" ref="annListRef" :role="reclassifyMode ? 'group' : 'listbox'" aria-label="标注对象"
+            :aria-multiselectable="reclassifyMode ? undefined : true">
           <div v-if="annotations.length===0" class="empty-hint">暂无标注</div>
           <div v-for="(ann,idx) in annotations" :key="idx" :data-ann-index="idx"
-            role="option" :aria-selected="selectedAnnIndices.has(idx)"
-            :class="['ann-item',{selected:selectedAnnIndices.has(idx)}]" @click="selectAnn(idx,$event.shiftKey)">
+            :role="reclassifyMode ? undefined : 'option'" :aria-selected="reclassifyMode ? undefined : selectedAnnIndices.has(idx)"
+            :class="['ann-item',{selected:reclassifyMode ? reclassifyTargets.has(ann) : selectedAnnIndices.has(idx)}]"
+            @click="reclassifyMode ? toggleReclassifyTarget(ann) : selectAnn(idx,$event.shiftKey)">
+            <input v-if="reclassifyMode" type="checkbox" class="reclassify-checkbox"
+              :aria-label="`选择标注 #${idx+1} ${clsName(ann.class_id)}`" :checked="reclassifyTargets.has(ann)"
+              :disabled="annotationEditsLocked || isDrawing" @click.stop @keydown.space.stop @change="toggleReclassifyTarget(ann)" />
             <span class="class-dot" :style="{background:clsColor(ann.class_id)}"></span>
             <span class="ann-label">
               <span class="ann-name" :title="`#${idx+1} ${clsName(ann.class_id)}`">#{{ idx+1 }} {{ clsName(ann.class_id) }}</span>
@@ -264,13 +282,18 @@ const selectedClassId = ref<number>(0)
 const selectedAnnIdx = ref(-1)
 const selectedAnnIndices = ref(new Set<number>())
 const selectedAnnotation = computed(() => annotations.value[selectedAnnIdx.value])
-let reclassifySnapshot: {imageId:number;targets:{index:number;annotation:AnnotationData}[]}|null=null
-const canEditSelectedClasses = computed(()=>loadedAnnotationsId.value===currentImageId.value&&
-  currentImage.value?.status!=='reviewed'&&selectedAnnIndices.value.size>0&&defectClasses.value.length>1)
-const selectedCommonClassId = computed(()=>{
-  const classId=selectedAnnotation.value?.class_id
-  return [...selectedAnnIndices.value].every(index=>annotations.value[index]?.class_id===classId)?classId:undefined
-})
+const reclassifyMode = ref(false)
+const reclassifyClassId = ref<number>()
+const reclassifyTargets = reactive(new Set<AnnotationData>())
+const reclassifySelection = computed(()=>reclassifyTargets.size
+  ? annotations.value.flatMap((annotation,index)=>reclassifyTargets.has(annotation)?[{index,annotation}]:[])
+  : [])
+const canReclassify = computed(()=>loadedAnnotationsId.value===currentImageId.value&&
+  currentImage.value?.status!=='reviewed'&&annotations.value.length>0&&defectClasses.value.length>1)
+const canApplyReclassify = computed(()=>canReclassify.value&&defectClasses.value.some(cls=>cls.id===reclassifyClassId.value)&&
+  reclassifySelection.value.some(({annotation})=>annotation.class_id!==reclassifyClassId.value))
+watch([currentImageId,loadedAnnotationsId,canReclassify],resetReclassify)
+watch(()=>reclassifySelection.value.length,count=>{if(!count)reclassifyClassId.value=undefined})
 const annListRef = ref<HTMLElement>()
 const currentTool = ref('select')
 const brushSize = ref(2)
@@ -1521,37 +1544,36 @@ async function selectAnn(idx:number,toggle=false){
   applySelection(indices,indices.has(idx)?idx:selectedAnnIdx.value)
 }
 
-function rememberReclassifyTargets(open:boolean){
-  if(!open)return
-  reclassifySnapshot=null
-  if(!canEditSelectedClasses.value||annotationEditsLocked.value||switchingImage||isDrawing.value)return
-  finishCanvasGesture()
-  const targets=[...selectedAnnIndices.value].flatMap(index=>{
-    const annotation=annotations.value[index]
-    return annotation?[{index,annotation}]:[]
-  })
-  if(targets.length)reclassifySnapshot={imageId:currentImageId.value,targets}
+function resetReclassify(){
+  reclassifyMode.value=false
+  reclassifyTargets.clear()
+  reclassifyClassId.value=undefined
 }
 
-function reclassifySelection(classId:number){
-  const snapshot=reclassifySnapshot
-  reclassifySnapshot=null
-  if(!snapshot||annotationEditsLocked.value||switchingImage||isDrawing.value||
-     !defectClasses.value.some(cls=>cls.id===classId))return
-  const {imageId,targets}=snapshot
-  const indices=selectedAnnIndices.value
-  if(currentImageId.value!==imageId||!canEditSelectedClasses.value||targets.length!==indices.size||
-     targets.some(({index,annotation})=>!indices.has(index)||annotations.value[index]!==annotation)){
-    ElMessage.warning('选中的标注已变化，请重新选择')
-    return
-  }
-  const changed=targets.filter(({annotation})=>annotation.class_id!==classId)
-  if(!changed.length)return
+function toggleReclassifyMode(){
+  if(reclassifyMode.value){resetReclassify();return}
+  if(!canReclassify.value||annotationEditsLocked.value||switchingImage||isDrawing.value)return
+  finishCanvasGesture()
+  reclassifyMode.value=true
+}
+
+function toggleReclassifyTarget(annotation:AnnotationData){
+  if(!reclassifyMode.value||!canReclassify.value||annotationEditsLocked.value||switchingImage||isDrawing.value)return
+  if(reclassifyTargets.has(annotation))reclassifyTargets.delete(annotation)
+  else reclassifyTargets.add(annotation)
+}
+
+function applyReclassify(){
+  const classId=reclassifyClassId.value
+  if(classId==null||!reclassifyMode.value||!canApplyReclassify.value||annotationEditsLocked.value||switchingImage||isDrawing.value)return
+  finishCanvasGesture()
   pushUndo()
-  for(const {index,annotation} of changed){
+  for(const {index,annotation} of reclassifySelection.value){
+    if(annotation.class_id===classId)continue
     // 旧分数反映原推理类别，改类后清除。
     annotations.value[index]={...annotation,class_id:classId,class_name:undefined,class_color:undefined,confidence:null}
   }
+  resetReclassify()
   dirty.value=true
   renderAnnotations()
   showSelectionHandles()
@@ -1865,10 +1887,7 @@ function zoomFit(){
 }
 function onKD(e:KeyboardEvent){
   if(previewDialogOpen.value||filterOpen.value)return
-  const target=e.target as HTMLElement
-  const classSelectUndoRedo=e.ctrlKey&&['z','y'].includes(e.key.toLowerCase())&&
-    target?.matches('.reclassify-select input[aria-expanded="false"]')
-  if(!classSelectUndoRedo&&target?.closest('input:not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"],[role="spinbutton"]'))return
+  if((e.target as HTMLElement)?.closest('input:not([type="radio"]):not([type="checkbox"]):not([type="button"]):not([type="submit"]),textarea,select,[contenteditable="true"],[role="spinbutton"]'))return
   if(annotationEditsLocked.value&&e.ctrlKey&&['z','y','s','v'].includes(e.key.toLowerCase())){e.preventDefault();return}
   if(e.key==='Control')ctrlDown.value=true
   else if(e.code==='Space'){e.preventDefault();spaceDown.value=true}
@@ -1955,14 +1974,18 @@ function imgSC(img:ImageInfo){return{'sc-u':img.status==='unlabeled','sc-l':img.
 .inference-mode-help{flex-basis:100%;color:#606266;line-height:1.4;padding-top:7px}
 .inference-model-field{width:100%}
 .status-action{min-width:104px;font-weight:600}
-.selected-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:#15354e;font-size:12px;color:#d2eaff;overflow-wrap:anywhere;flex-shrink:0}
-.selected-summary-text{min-width:0}
-.reclassify-select{width:112px;flex-shrink:0}
+.selected-summary{padding:6px 12px;background:#15354e;font-size:12px;color:#d2eaff;overflow-wrap:anywhere;flex-shrink:0}
+.ann-header{display:flex;align-items:center;gap:8px;white-space:nowrap}
+.panel-title.ann-header{padding-block:6px}
+.reclassify-actions{display:flex;align-items:center;gap:4px;min-width:0}
+.reclassify-actions :deep(.el-button){width:24px;padding:0;flex-shrink:0}
+.reclassify-select{width:100px;min-width:0}
 .reclassify-select :deep(.el-select__wrapper:not(.is-disabled)){background:#203f56;box-shadow:0 0 0 1px #58778d inset}
 .reclassify-select :deep(.el-select__wrapper.is-focused){box-shadow:0 0 0 1px #409eff inset}
 .reclassify-select :deep(.el-select__wrapper:not(.is-disabled) .el-select__placeholder),
 .reclassify-select :deep(.el-select__wrapper:not(.is-disabled) .el-select__caret){color:#e0effa}
 .reclassify-option{display:flex;align-items:center;gap:8px}
+.reclassify-checkbox{width:14px;height:14px;margin:0 2px 0 0;flex-shrink:0;accent-color:#409eff;cursor:pointer}
 .ann-confidence{display:block;color:#93caff;font-size:11px;line-height:14px}
 .panel-section{border-bottom:1px solid #333}.panel-title{padding:10px 12px;font-size:13px;font-weight:600;color:#aaa;flex-shrink:0}
 .class-list{padding:0 8px 10px}
